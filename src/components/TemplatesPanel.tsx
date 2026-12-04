@@ -35,7 +35,28 @@ import {
   I8Underline,
   I8Undo,
 } from './Icons8';
-import type { ClientUser, EmailTemplate } from '../types';
+import {
+  AlertOctagon,
+  Archive,
+  ArrowLeft,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  FolderInput,
+  Forward,
+  Lock,
+  Mail,
+  Monitor,
+  MoreVertical,
+  Printer,
+  Reply,
+  Search,
+  Smartphone,
+  Star,
+  Trash2,
+} from 'lucide-react';
+import type { ClientUser, EmailTemplate, GmailAccountInfo } from '../types';
 import { api } from '../utils/api';
 import {
   resolveTemplateText,
@@ -205,13 +226,17 @@ function previewResolve(text: string, sample?: ClientUser): string {
   return resolveTemplateText(text, sample ?? {}, true);
 }
 
-function buildEmailPreviewDoc(rawBody: string, sample?: ClientUser): string {
+function buildEmailPreviewDoc(
+  rawBody: string,
+  sample?: ClientUser,
+  gmailSeamless = false,
+): string {
   const resolved = previewResolve(rawBody, sample);
   const contentHtml = resolved.trim()
     ? isHtmlMarkup(resolved)
       ? sanitizeEmailHtml(resolved)
       : `<div style="white-space:pre-wrap;">${escapeHtmlText(resolved)}</div>`
-    : `<p style="color:#94A3B8;font-style:italic;">Escribe contenido en el editor visual o en Código HTML para visualizarlo aquí.</p>`;
+    : `<p style="color:#5F6368;font-style:italic;">Escribe contenido en el editor visual o en Código HTML para visualizarlo aquí.</p>`;
 
   return `<!doctype html>
 <html lang="es">
@@ -220,16 +245,16 @@ function buildEmailPreviewDoc(rawBody: string, sample?: ClientUser): string {
     <style>
       body {
         margin: 0;
-        padding: 20px;
+        padding: ${gmailSeamless ? '4px 0 16px 0' : '20px'};
         font-family: Arial, Helvetica, sans-serif;
         font-size: 14px;
-        line-height: 1.6;
-        color: #1E293B;
+        line-height: 1.55;
+        color: ${gmailSeamless ? '#222222' : '#1E293B'};
         background: #FFFFFF;
         word-break: break-word;
       }
       img { max-width: 100%; height: auto; }
-      a { color: #1D4ED8; }
+      a { color: #1155CC; }
       ul, ol { padding-left: 22px; margin: 8px 0; }
       h1, h2, h3, p { margin-top: 0; }
     </style>
@@ -238,15 +263,27 @@ function buildEmailPreviewDoc(rawBody: string, sample?: ClientUser): string {
 </html>`;
 }
 
+function getInitials(label: string): string {
+  const cleaned = label.trim();
+  if (!cleaned) return 'U';
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
+}
+
 interface TemplatesPanelProps {
   templates: EmailTemplate[];
   users: ClientUser[];
+  senderAccount?: GmailAccountInfo | null;
   onNotify: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
 export function TemplatesPanel({
   templates,
   users,
+  senderAccount = null,
   onNotify,
 }: TemplatesPanelProps) {
   const [selectedId, setSelectedId] = useState<string | '__new__'>(
@@ -258,6 +295,14 @@ export function TemplatesPanel({
   const [viewMode, setViewMode] = useState<TemplateViewMode>('editor');
   const [codeSplitPreview, setCodeSplitPreview] = useState(true);
   const [previewUserId, setPreviewUserId] = useState<string>(users[0]?.id ?? '');
+  const [previewViewport, setPreviewViewport] = useState<'desktop' | 'mobile'>(
+    'desktop',
+  );
+  const [showGmailDetails, setShowGmailDetails] = useState(false);
+  const [previewStarred, setPreviewStarred] = useState(false);
+  const [previewReplyMode, setPreviewReplyMode] = useState<
+    'reply' | 'forward' | null
+  >(null);
   const [isSaving, setIsSaving] = useState(false);
 
   // Collapsible layout panels
@@ -363,9 +408,53 @@ export function TemplatesPanel({
   );
 
   const previewDoc = useMemo(
-    () => buildEmailPreviewDoc(body, sampleUser),
+    () => buildEmailPreviewDoc(body, sampleUser, false),
     [body, sampleUser],
   );
+
+  const gmailPreviewDoc = useMemo(
+    () => buildEmailPreviewDoc(body, sampleUser, true),
+    [body, sampleUser],
+  );
+
+  const previewMeta = useMemo(() => {
+    const senderEmail = senderAccount?.email?.trim() || 'grupoulep@gmail.com';
+    const senderName =
+      senderAccount?.displayName?.trim() ||
+      (senderEmail.includes('@') ? 'EMAIL ULEP' : senderEmail);
+    const senderDomain = senderEmail.includes('@')
+      ? senderEmail.split('@')[1]
+      : 'gmail.com';
+    const recipientName = sampleUser?.fullName?.trim() || 'Destinatario de prueba';
+    const recipientEmail =
+      sampleUser?.email?.trim() || 'destinatario@ejemplo.com';
+    const resolvedSubject = previewResolve(subject || '(Sin asunto)', sampleUser);
+    const now = new Date();
+    const shortTime = now.toLocaleTimeString('es-ES', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const fullDate = now.toLocaleString('es-ES', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    return {
+      senderEmail,
+      senderName,
+      senderDomain,
+      senderPhoto: senderAccount?.photoURL ?? null,
+      senderInitials: getInitials(senderName),
+      recipientName,
+      recipientEmail,
+      recipientInitials: getInitials(recipientName),
+      resolvedSubject,
+      shortTime,
+      fullDate,
+    };
+  }, [senderAccount, sampleUser, subject]);
 
   const isDirty = useMemo(() => {
     if (selectedId === '__new__') {
@@ -1646,52 +1735,591 @@ export function TemplatesPanel({
                 </div>
               </div>
             ) : (
-              /* MODE C: FULL EMAIL PREVIEW */
-              <div className="bg-white border border-[#CBD5E1] rounded-xl overflow-hidden">
-                <div className="px-5 py-3.5 bg-white border-b border-[#CBD5E1] flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2 text-[13px] font-medium text-[#0F172A]">
-                    <I8TemplateDoc className="h-4 w-4" />
-                    Previsualización con destinatario real
+              /* MODE C: REALISTIC GMAIL INBOX PREVIEW */
+              <div className="bg-white border border-[#CBD5E1] rounded-xl overflow-hidden flex flex-col">
+                {/* Preview Simulation Controls Bar */}
+                <div className="px-4 py-3 bg-white border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                    <span className="text-[12px] font-semibold text-[#0F172A] whitespace-nowrap">
+                      Destinatario:
+                    </span>
+                    {users.length > 0 ? (
+                      <select
+                        aria-label="Seleccionar destinatario para vista previa"
+                        value={previewUserId}
+                        onChange={(e) => setPreviewUserId(e.target.value)}
+                        className="h-8 max-w-[280px] px-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
+                      >
+                        {users.map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.fullName || u.email} ({u.company || 'Sin empresa'})
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="text-[12px] text-[#64748B]">
+                        Destinatario de prueba (destinatario@ejemplo.com)
+                      </span>
+                    )}
                   </div>
-                  {users.length > 0 && (
-                    <select
-                      value={previewUserId}
-                      onChange={(e) => setPreviewUserId(e.target.value)}
-                      className="h-8 px-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-md text-[#0F172A]"
+
+                  <div className="flex items-center gap-2">
+                    <div className="inline-flex items-center p-0.5 bg-[#F1F5F9] border border-[#CBD5E1] rounded-lg">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewViewport('desktop')}
+                        className={`inline-flex items-center gap-1.5 h-7 px-2.5 text-[12px] font-medium rounded-md transition-colors ${
+                          previewViewport === 'desktop'
+                            ? 'bg-white text-[#0F172A] shadow-xs'
+                            : 'text-[#475569] hover:text-[#0F172A]'
+                        }`}
+                      >
+                        <Monitor className="h-3.5 w-3.5" />
+                        <span>Escritorio</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewViewport('mobile')}
+                        className={`inline-flex items-center gap-1.5 h-7 px-2.5 text-[12px] font-medium rounded-md transition-colors ${
+                          previewViewport === 'mobile'
+                            ? 'bg-white text-[#0F172A] shadow-xs'
+                            : 'text-[#475569] hover:text-[#0F172A]'
+                        }`}
+                      >
+                        <Smartphone className="h-3.5 w-3.5" />
+                        <span>Móvil</span>
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowGmailDetails((v) => !v)}
+                      className={`inline-flex items-center gap-1 h-8 px-2.5 text-[12px] font-medium border rounded-lg transition-colors ${
+                        showGmailDetails
+                          ? 'bg-[#EFF6FF] border-[#93C5FD] text-[#1D4ED8]'
+                          : 'bg-white border-[#CBD5E1] text-[#334155] hover:border-[#94A3B8]'
+                      }`}
                     >
-                      {users.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.fullName || u.email} ({u.company || 'Sin empresa'})
-                        </option>
-                      ))}
-                    </select>
-                  )}
+                      <span>{showGmailDetails ? 'Ocultar detalles' : 'Detalles'}</span>
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 transition-transform ${
+                          showGmailDetails ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
                 </div>
 
-                <div className="p-5 space-y-4 bg-white">
-                  <div className="space-y-1 pb-3 border-b border-[#E2E8F0] text-[13px]">
-                    <div className="flex gap-2">
-                      <span className="text-[#64748B] w-16 shrink-0">Para:</span>
-                      <span className="font-mono text-[#0F172A]">
-                        {sampleUser
-                          ? `${sampleUser.fullName} <${sampleUser.email}>`
-                          : 'destinatario@ejemplo.com'}
-                      </span>
-                    </div>
-                    <div className="flex gap-2">
-                      <span className="text-[#64748B] w-16 shrink-0">Asunto:</span>
-                      <span className="font-semibold text-[#0F172A]">
-                        {previewResolve(subject || '(Sin asunto)', sampleUser)}
-                      </span>
-                    </div>
-                  </div>
+                {/* Gmail Surface Stage */}
+                <div
+                  className={
+                    previewViewport === 'mobile'
+                      ? 'p-5 bg-[#F1F5F9] flex justify-center'
+                      : 'bg-white'
+                  }
+                >
+                  {previewViewport === 'desktop' ? (
+                    /* GMAIL WEB DESKTOP VIEW */
+                    <div className="w-full bg-white text-[#1F1F1F]">
+                      {/* Gmail Top Chrome Bar */}
+                      <div className="px-4 py-2.5 bg-[#F6F8FC] border-b border-[#E5E7EB] flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <svg
+                            viewBox="0 0 24 24"
+                            className="h-5 w-5 shrink-0"
+                            aria-hidden="true"
+                          >
+                            <path
+                              fill="#4285F4"
+                              d="M3 7.5V18a2 2 0 0 0 2 2h2V10.7L3 7.5z"
+                            />
+                            <path
+                              fill="#34A853"
+                              d="M17 20h2a2 2 0 0 0 2-2V7.5l-4 3.2V20z"
+                            />
+                            <path
+                              fill="#FBBC05"
+                              d="M17 10.7V6.2l2.2-1.7A1.5 1.5 0 0 1 21 5.7v1.8l-4 3.2z"
+                            />
+                            <path
+                              fill="#EA4335"
+                              d="M7 10.7V6.2L12 10l5-3.8v4.5L12 14.5l-5-3.8z"
+                            />
+                            <path
+                              fill="#C5221F"
+                              d="M3 7.5V5.7a1.5 1.5 0 0 1 1.8-1.2L7 6.2v4.5L3 7.5z"
+                            />
+                          </svg>
+                          <span className="text-[17px] font-medium tracking-tight text-[#444746]">
+                            Gmail
+                          </span>
+                        </div>
 
-                  <iframe
-                    title="Vista previa del correo electrónico"
-                    sandbox=""
-                    srcDoc={previewDoc}
-                    className="w-full min-h-[420px] border border-[#CBD5E1] rounded-lg bg-white"
-                  />
+                        <div className="hidden sm:flex items-center gap-2.5 flex-1 max-w-[460px] h-9 px-3.5 bg-[#EAF1FB] rounded-full text-[13px] text-[#5F6368]">
+                          <Search className="h-4 w-4 text-[#444746] shrink-0" />
+                          <span className="truncate">
+                            Buscar en el correo electrónico
+                          </span>
+                        </div>
+
+                        <div
+                          className="h-8 w-8 rounded-full bg-[#1A73E8] text-white text-[12px] font-semibold flex items-center justify-center shrink-0"
+                          title={`Bandeja de ${previewMeta.recipientName} <${previewMeta.recipientEmail}>`}
+                        >
+                          {previewMeta.recipientInitials}
+                        </div>
+                      </div>
+
+                      {/* Gmail Message Action Toolbar */}
+                      <div className="px-4 py-2 bg-white border-b border-[#ECEFF1] flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-1 text-[#444746]">
+                          <button
+                            type="button"
+                            onClick={() => handleSwitchMode('editor')}
+                            className="h-8 w-8 rounded-full hover:bg-[#F1F3F4] inline-flex items-center justify-center transition-colors"
+                            title="Volver al editor"
+                            aria-label="Volver al editor"
+                          >
+                            <ArrowLeft className="h-4 w-4" />
+                          </button>
+
+                          <div className="h-4 w-px bg-[#E0E0E0] mx-1.5" />
+
+                          <span
+                            className="h-8 w-8 rounded-full inline-flex items-center justify-center text-[#5F6368]"
+                            aria-hidden="true"
+                          >
+                            <Archive className="h-4 w-4" />
+                          </span>
+                          <span
+                            className="h-8 w-8 rounded-full inline-flex items-center justify-center text-[#5F6368]"
+                            aria-hidden="true"
+                          >
+                            <AlertOctagon className="h-4 w-4" />
+                          </span>
+                          <span
+                            className="h-8 w-8 rounded-full inline-flex items-center justify-center text-[#5F6368]"
+                            aria-hidden="true"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </span>
+
+                          <div className="h-4 w-px bg-[#E0E0E0] mx-1.5" />
+
+                          <span
+                            className="h-8 w-8 rounded-full inline-flex items-center justify-center text-[#5F6368]"
+                            aria-hidden="true"
+                          >
+                            <Mail className="h-4 w-4" />
+                          </span>
+                          <span
+                            className="h-8 w-8 rounded-full inline-flex items-center justify-center text-[#5F6368]"
+                            aria-hidden="true"
+                          >
+                            <Clock className="h-4 w-4" />
+                          </span>
+                          <span
+                            className="h-8 w-8 rounded-full inline-flex items-center justify-center text-[#5F6368]"
+                            aria-hidden="true"
+                          >
+                            <FolderInput className="h-4 w-4" />
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 text-[12px] text-[#5F6368]">
+                          <span className="tabular-nums">1 de 1</span>
+                          <span className="inline-flex items-center gap-1 opacity-50">
+                            <ChevronLeft className="h-4 w-4" />
+                            <ChevronRight className="h-4 w-4" />
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Subject Row */}
+                      <div className="pl-5 sm:pl-[72px] pr-5 pt-5 pb-3 flex items-start justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                          <h2 className="text-[21px] sm:text-[22px] leading-snug font-normal text-[#1F1F1F] break-words">
+                            {previewMeta.resolvedSubject}
+                          </h2>
+                          <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium bg-[#E8EAED] text-[#444746] rounded">
+                            Recibidos
+                          </span>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => window.print()}
+                          className="h-8 w-8 rounded-full hover:bg-[#F1F3F4] text-[#444746] inline-flex items-center justify-center shrink-0 transition-colors"
+                          title="Imprimir vista previa"
+                          aria-label="Imprimir vista previa"
+                        >
+                          <Printer className="h-4 w-4" />
+                        </button>
+                      </div>
+
+                      {/* Sender Row */}
+                      <div className="px-5 pt-1 pb-3 flex items-start gap-3">
+                        {previewMeta.senderPhoto ? (
+                          <img
+                            src={previewMeta.senderPhoto}
+                            alt={previewMeta.senderName}
+                            referrerPolicy="no-referrer"
+                            className="h-10 w-10 rounded-full object-cover shrink-0 border border-[#E2E8F0]"
+                          />
+                        ) : (
+                          <div className="h-10 w-10 rounded-full bg-gradient-to-br from-[#2563EB] to-[#1D4ED8] text-white text-[14px] font-semibold flex items-center justify-center shrink-0">
+                            {previewMeta.senderInitials}
+                          </div>
+                        )}
+
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-baseline justify-between gap-2">
+                            <div className="flex flex-wrap items-baseline gap-1.5 min-w-0">
+                              <span className="text-[14px] font-bold text-[#1F1F1F] truncate">
+                                {previewMeta.senderName}
+                              </span>
+                              <span className="text-[12px] text-[#5E5E5E] truncate">
+                                &lt;{previewMeta.senderEmail}&gt;
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1 text-[12px] text-[#5E5E5E] shrink-0">
+                              <span className="mr-1.5 tabular-nums">
+                                {previewMeta.shortTime} (hace 0 min)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setPreviewStarred((v) => !v)}
+                                className="h-8 w-8 rounded-full hover:bg-[#F1F3F4] inline-flex items-center justify-center transition-colors"
+                                title={
+                                  previewStarred
+                                    ? 'Quitar destacado'
+                                    : 'Destacar mensaje'
+                                }
+                                aria-label={
+                                  previewStarred
+                                    ? 'Quitar destacado'
+                                    : 'Destacar mensaje'
+                                }
+                              >
+                                <Star
+                                  className={`h-4 w-4 ${
+                                    previewStarred
+                                      ? 'fill-[#F4B400] text-[#F4B400]'
+                                      : 'text-[#5F6368]'
+                                  }`}
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewReplyMode((m) =>
+                                    m === 'reply' ? null : 'reply',
+                                  )
+                                }
+                                className="h-8 w-8 rounded-full hover:bg-[#F1F3F4] text-[#5F6368] inline-flex items-center justify-center transition-colors"
+                                title="Responder"
+                                aria-label="Responder"
+                              >
+                                <Reply className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="relative mt-0.5 flex items-center gap-1 text-[12px] text-[#5E5E5E]">
+                            <span>para mí</span>
+                            <button
+                              type="button"
+                              onClick={() => setShowGmailDetails((v) => !v)}
+                              className="h-5 w-5 rounded hover:bg-[#F1F3F4] inline-flex items-center justify-center text-[#5F6368] transition-colors"
+                              title="Mostrar detalles del mensaje"
+                              aria-label="Mostrar detalles del mensaje"
+                            >
+                              <ChevronDown
+                                className={`h-3.5 w-3.5 transition-transform ${
+                                  showGmailDetails ? 'rotate-180' : ''
+                                }`}
+                              />
+                            </button>
+                          </div>
+
+                          {/* Expandable Authentic Gmail Header Details Card */}
+                          {showGmailDetails && (
+                            <div className="mt-2.5 max-w-[520px] p-3.5 bg-white border border-[#DADCE0] rounded-lg shadow-md text-[12px] leading-relaxed">
+                              <dl className="grid grid-cols-[90px_1fr] gap-y-1.5 gap-x-2">
+                                <dt className="text-right text-[#5F6368]">de:</dt>
+                                <dd className="text-[#1F1F1F] break-all">
+                                  <span className="font-semibold">
+                                    {previewMeta.senderName}
+                                  </span>{' '}
+                                  &lt;{previewMeta.senderEmail}&gt;
+                                </dd>
+
+                                <dt className="text-right text-[#5F6368]">para:</dt>
+                                <dd className="text-[#1F1F1F] break-all">
+                                  {previewMeta.recipientName} &lt;
+                                  {previewMeta.recipientEmail}&gt;
+                                </dd>
+
+                                <dt className="text-right text-[#5F6368]">fecha:</dt>
+                                <dd className="text-[#1F1F1F]">
+                                  {previewMeta.fullDate}
+                                </dd>
+
+                                <dt className="text-right text-[#5F6368]">asunto:</dt>
+                                <dd className="text-[#1F1F1F]">
+                                  {previewMeta.resolvedSubject}
+                                </dd>
+
+                                <dt className="text-right text-[#5F6368]">
+                                  enviado por:
+                                </dt>
+                                <dd className="text-[#1F1F1F]">
+                                  {previewMeta.senderDomain}
+                                </dd>
+
+                                <dt className="text-right text-[#5F6368]">
+                                  seguridad:
+                                </dt>
+                                <dd className="text-[#1F1F1F] inline-flex items-center gap-1.5">
+                                  <Lock className="h-3.5 w-3.5 text-[#188038]" />
+                                  <span>Cifrado estándar (TLS)</span>
+                                </dd>
+                              </dl>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Seamless Gmail Email Body Canvas */}
+                      <div className="pl-5 sm:pl-[72px] pr-5 sm:pr-8 pt-2 pb-6">
+                        <iframe
+                          title="Vista previa del correo electrónico"
+                          sandbox=""
+                          srcDoc={gmailPreviewDoc}
+                          className="w-full min-h-[430px] border-0 bg-white block"
+                        />
+                      </div>
+
+                      {/* Gmail Bottom Reply / Forward Actions */}
+                      <div className="pl-5 sm:pl-[72px] pr-5 pb-6 flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewReplyMode((m) =>
+                              m === 'reply' ? null : 'reply',
+                            )
+                          }
+                          className={`inline-flex items-center gap-2 h-9 px-5 text-[13px] font-medium rounded-full border transition-colors ${
+                            previewReplyMode === 'reply'
+                              ? 'bg-[#E8F0FE] border-[#1A73E8] text-[#1A73E8]'
+                              : 'bg-white border-[#747775] text-[#444746] hover:bg-[#F2F2F2]'
+                          }`}
+                        >
+                          <Reply className="h-4 w-4" />
+                          <span>Responder</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewReplyMode((m) =>
+                              m === 'forward' ? null : 'forward',
+                            )
+                          }
+                          className={`inline-flex items-center gap-2 h-9 px-5 text-[13px] font-medium rounded-full border transition-colors ${
+                            previewReplyMode === 'forward'
+                              ? 'bg-[#E8F0FE] border-[#1A73E8] text-[#1A73E8]'
+                              : 'bg-white border-[#747775] text-[#444746] hover:bg-[#F2F2F2]'
+                          }`}
+                        >
+                          <Forward className="h-4 w-4" />
+                          <span>Reenviar</span>
+                        </button>
+                      </div>
+
+                      {previewReplyMode && (
+                        <div className="pl-5 sm:pl-[72px] pr-5 pb-6">
+                          <div className="border border-[#DADCE0] rounded-xl p-4 bg-white shadow-xs space-y-3">
+                            <div className="flex items-center justify-between gap-2 text-[12px] text-[#5F6368] pb-2 border-b border-[#ECEFF1]">
+                              <div className="flex items-center gap-2 min-w-0">
+                                {previewReplyMode === 'reply' ? (
+                                  <Reply className="h-3.5 w-3.5 shrink-0" />
+                                ) : (
+                                  <Forward className="h-3.5 w-3.5 shrink-0" />
+                                )}
+                                <span className="truncate">
+                                  {previewReplyMode === 'reply'
+                                    ? `${previewMeta.senderName} <${previewMeta.senderEmail}>`
+                                    : `Reenviar: ${previewMeta.resolvedSubject}`}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setPreviewReplyMode(null)}
+                                className="text-[#5F6368] hover:text-[#1F1F1F] font-medium"
+                              >
+                                Cerrar
+                              </button>
+                            </div>
+                            <p className="text-[13px] text-[#5F6368]">
+                              Así verá el destinatario las respuestas a tu plantilla en su bandeja de Gmail.
+                            </p>
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleSwitchMode('editor')}
+                                className="h-8 px-4 rounded-full bg-[#0B57D0] hover:bg-[#0842A0] text-white text-[12px] font-medium transition-colors"
+                              >
+                                Editar plantilla
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    /* GMAIL MOBILE APP VIEW */
+                    <div className="w-full max-w-[390px] bg-white rounded-[26px] border border-[#CBD5E1] shadow-lg overflow-hidden text-[#1F1F1F]">
+                      {/* Mobile Status & Action Bar */}
+                      <div className="px-5 pt-2.5 pb-1.5 flex items-center justify-between text-[11px] font-semibold text-[#1F1F1F]">
+                        <span className="tabular-nums">{previewMeta.shortTime}</span>
+                        <span className="text-[#5F6368] font-medium">5G · 100%</span>
+                      </div>
+
+                      <div className="px-3 py-2 border-b border-[#ECEFF1] flex items-center justify-between text-[#444746]">
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchMode('editor')}
+                          className="h-8 w-8 rounded-full hover:bg-[#F1F3F4] inline-flex items-center justify-center"
+                          title="Volver al editor"
+                          aria-label="Volver al editor"
+                        >
+                          <ArrowLeft className="h-4 w-4" />
+                        </button>
+                        <div className="flex items-center gap-3 pr-1 text-[#5F6368]">
+                          <Archive className="h-4 w-4" aria-hidden="true" />
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                          <Mail className="h-4 w-4" aria-hidden="true" />
+                          <MoreVertical className="h-4 w-4" aria-hidden="true" />
+                        </div>
+                      </div>
+
+                      {/* Mobile Subject Row */}
+                      <div className="px-4 pt-4 pb-2 flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h2 className="text-[19px] leading-snug font-normal text-[#1F1F1F] break-words">
+                            {previewMeta.resolvedSubject}
+                          </h2>
+                          <span className="mt-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium bg-[#E8EAED] text-[#444746] rounded">
+                            Recibidos
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewStarred((v) => !v)}
+                          className="h-8 w-8 rounded-full hover:bg-[#F1F3F4] inline-flex items-center justify-center shrink-0"
+                          aria-label="Destacar mensaje"
+                        >
+                          <Star
+                            className={`h-4 w-4 ${
+                              previewStarred
+                                ? 'fill-[#F4B400] text-[#F4B400]'
+                                : 'text-[#5F6368]'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      {/* Mobile Sender Row */}
+                      <div className="px-4 py-2.5 flex items-start gap-2.5">
+                        {previewMeta.senderPhoto ? (
+                          <img
+                            src={previewMeta.senderPhoto}
+                            alt={previewMeta.senderName}
+                            referrerPolicy="no-referrer"
+                            className="h-9 w-9 rounded-full object-cover shrink-0 border border-[#E2E8F0]"
+                          />
+                        ) : (
+                          <div className="h-9 w-9 rounded-full bg-gradient-to-br from-[#2563EB] to-[#1D4ED8] text-white text-[13px] font-semibold flex items-center justify-center shrink-0">
+                            {previewMeta.senderInitials}
+                          </div>
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="text-[14px] font-semibold text-[#1F1F1F] truncate">
+                              {previewMeta.senderName}
+                            </span>
+                            <span className="text-[11px] text-[#5E5E5E] shrink-0 tabular-nums">
+                              {previewMeta.shortTime}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowGmailDetails((v) => !v)}
+                            className="inline-flex items-center gap-0.5 text-[12px] text-[#5E5E5E]"
+                          >
+                            <span>para mí</span>
+                            <ChevronDown
+                              className={`h-3.5 w-3.5 transition-transform ${
+                                showGmailDetails ? 'rotate-180' : ''
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      </div>
+
+                      {showGmailDetails && (
+                        <div className="mx-4 mb-2 p-3 bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg text-[11px] space-y-1 text-[#334155]">
+                          <div className="break-all">
+                            <span className="text-[#64748B]">De: </span>
+                            {previewMeta.senderEmail}
+                          </div>
+                          <div className="break-all">
+                            <span className="text-[#64748B]">Para: </span>
+                            {previewMeta.recipientEmail}
+                          </div>
+                          <div>
+                            <span className="text-[#64748B]">Fecha: </span>
+                            {previewMeta.fullDate}
+                          </div>
+                          <div className="inline-flex items-center gap-1 text-[#188038]">
+                            <Lock className="h-3 w-3" />
+                            <span>Cifrado estándar (TLS)</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Mobile Email Body */}
+                      <div className="px-4 pt-1 pb-4">
+                        <iframe
+                          title="Vista previa móvil del correo electrónico"
+                          sandbox=""
+                          srcDoc={gmailPreviewDoc}
+                          className="w-full min-h-[380px] border-0 bg-white block"
+                        />
+                      </div>
+
+                      {/* Mobile Bottom Actions */}
+                      <div className="px-4 py-3 border-t border-[#ECEFF1] grid grid-cols-2 gap-2.5 bg-white">
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchMode('editor')}
+                          className="h-9 rounded-full border border-[#747775] text-[#444746] hover:bg-[#F2F2F2] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Reply className="h-3.5 w-3.5" />
+                          <span>Responder</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewViewport('desktop')}
+                          className="h-9 rounded-full border border-[#747775] text-[#444746] hover:bg-[#F2F2F2] text-[12px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Forward className="h-3.5 w-3.5" />
+                          <span>Reenviar</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

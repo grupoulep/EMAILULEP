@@ -423,6 +423,16 @@ export default function App() {
           <TemplatesPanel
             templates={workspaceData.templates}
             users={workspaceData.users}
+            senderAccount={
+              gmailAccount ??
+              (authUser
+                ? {
+                    email: authUser.email ?? '',
+                    displayName: authUser.displayName,
+                    photoURL: authUser.photoURL,
+                  }
+                : null)
+            }
             onNotify={notify}
           />
         )}
