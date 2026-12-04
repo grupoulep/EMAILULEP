@@ -1,0 +1,131 @@
+export type SidebarSection =
+  | 'registrar'
+  | 'carpetas'
+  | 'plantillas'
+  | 'enviar'
+  | 'conexion';
+
+export interface GmailAccountInfo {
+  email: string;
+  displayName: string | null;
+  photoURL: string | null;
+}
+
+export type ClientStatus = 'activo' | 'pendiente' | 'inactivo';
+
+export interface Folder {
+  id: string;
+  name: string;
+  description: string;
+  parentId: string | null;
+  accentColor: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClientUser {
+  id: string;
+  fullName: string;
+  email: string;
+  company: string;
+  phone: string;
+  role: string;
+  department: string;
+  city: string;
+  country: string;
+  address: string;
+  documentId: string;
+  customField1: string;
+  customField2: string;
+  customField3: string;
+  folderIds: string[];
+  status: ClientStatus;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EmailTemplate {
+  id: string;
+  name: string;
+  subject: string;
+  body: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type DispatchItemStatus =
+  | 'pendiente'
+  | 'enviando'
+  | 'en_transito'
+  | 'entregado'
+  | 'error';
+
+export interface AuditChecks {
+  emailSyntaxValid: boolean;
+  domainReachable: boolean;
+  templateVariablesResolved: boolean;
+  cadenceIntervalMs: number;
+  smtpCode: string;
+  payloadBytes: number;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  campaignId: string;
+  jobId: string;
+  recipientId: string;
+  recipientName: string;
+  recipientEmail: string;
+  folderName: string;
+  templateId: string;
+  templateName: string;
+  status: 'exito' | 'error' | 'en_transito';
+  attempt: number;
+  timestamp: string;
+  delayAppliedMs: number;
+  errorMessage: string | null;
+  checks: AuditChecks;
+}
+
+export interface DispatchJob {
+  id: string;
+  campaignId: string;
+  recipientId: string;
+  recipientName: string;
+  recipientEmail: string;
+  company: string;
+  folderName: string;
+  templateId: string;
+  templateName: string;
+  resolvedSubject: string;
+  resolvedBody: string;
+  status: DispatchItemStatus;
+  attempt: number;
+  scheduledAt: string | null;
+  dispatchedAt: string | null;
+  deliveredAt: string | null;
+  errorMessage: string | null;
+  auditId: string | null;
+}
+
+export interface QueueState {
+  isRunning: boolean;
+  isPaused: boolean;
+  activeCampaignId: string | null;
+  activeTemplateId: string | null;
+  activeTemplateName: string | null;
+  currentJobId: string | null;
+  intervalMs: number;
+  nextDispatchAt: string | null;
+  startedAt: string | null;
+  jobs: DispatchJob[];
+}
+
+export interface AppDatabaseState {
+  folders: Folder[];
+  users: ClientUser[];
+  templates: EmailTemplate[];
+  queue: QueueState;
+  auditLogs: AuditLogEntry[];
+}

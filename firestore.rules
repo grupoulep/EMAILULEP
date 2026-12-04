@@ -1,0 +1,264 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && ownerId == request.auth.uid;
+    }
+
+    function isValidFolderIdsList(list) {
+      return list is list
+        && list.size() <= 50
+        && (list.size() == 0 || isValidId(list[0]));
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidFolder(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'description', 'parentId', 'accentColor', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'description', 'parentId', 'accentColor', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 500
+        && (data.parentId == null || isValidId(data.parentId))
+        && data.accentColor is string && data.accentColor.size() <= 32 && data.accentColor.matches('^#[0-9a-fA-F]{6}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidContact(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'fullName', 'email', 'company', 'phone', 'role', 'folderIds', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'fullName', 'email', 'company', 'phone', 'role',
+          'department', 'city', 'country', 'address', 'documentId',
+          'customField1', 'customField2', 'customField3',
+          'folderIds', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.fullName is string && data.fullName.size() <= 160
+        && data.email is string && data.email.size() <= 254
+        && data.company is string && data.company.size() <= 160
+        && data.phone is string && data.phone.size() <= 60
+        && data.role is string && data.role.size() <= 120
+        && (!('department' in data) || (data.department is string && data.department.size() <= 120))
+        && (!('city' in data) || (data.city is string && data.city.size() <= 120))
+        && (!('country' in data) || (data.country is string && data.country.size() <= 120))
+        && (!('address' in data) || (data.address is string && data.address.size() <= 260))
+        && (!('documentId' in data) || (data.documentId is string && data.documentId.size() <= 100))
+        && (!('customField1' in data) || (data.customField1 is string && data.customField1.size() <= 250))
+        && (!('customField2' in data) || (data.customField2 is string && data.customField2.size() <= 250))
+        && (!('customField3' in data) || (data.customField3 is string && data.customField3.size() <= 250))
+        && isValidFolderIdsList(data.folderIds)
+        && data.status is string && data.status in ['activo', 'pendiente', 'inactivo']
+        && data.notes is string && data.notes.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTemplate(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'subject', 'body', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'subject', 'body', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 300
+        && data.body is string && data.body.size() <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditChecks(checks) {
+      return checks is map
+        && checks.keys().hasAll([
+          'emailSyntaxValid', 'domainReachable', 'templateVariablesResolved', 'cadenceIntervalMs', 'smtpCode', 'payloadBytes'
+        ])
+        && checks.keys().hasOnly([
+          'emailSyntaxValid', 'domainReachable', 'templateVariablesResolved', 'cadenceIntervalMs', 'smtpCode', 'payloadBytes'
+        ])
+        && checks.emailSyntaxValid is bool
+        && checks.domainReachable is bool
+        && checks.templateVariablesResolved is bool
+        && checks.cadenceIntervalMs is int && checks.cadenceIntervalMs >= 0 && checks.cadenceIntervalMs <= 600000
+        && checks.smtpCode is string && checks.smtpCode.size() <= 200
+        && checks.payloadBytes is int && checks.payloadBytes >= 0 && checks.payloadBytes <= 5000000;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'campaignId', 'jobId', 'recipientId', 'recipientName', 'recipientEmail',
+          'folderName', 'templateId', 'templateName', 'status', 'attempt', 'timestamp',
+          'delayAppliedMs', 'errorMessage', 'checks', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'campaignId', 'jobId', 'recipientId', 'recipientName', 'recipientEmail',
+          'folderName', 'templateId', 'templateName', 'status', 'attempt', 'timestamp',
+          'delayAppliedMs', 'errorMessage', 'checks', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.campaignId is string && data.campaignId.size() >= 1 && data.campaignId.size() <= 128
+        && data.jobId is string && data.jobId.size() >= 1 && data.jobId.size() <= 128
+        && data.recipientId is string && data.recipientId.size() >= 1 && data.recipientId.size() <= 128
+        && data.recipientName is string && data.recipientName.size() <= 160
+        && data.recipientEmail is string && data.recipientEmail.size() <= 254
+        && data.folderName is string && data.folderName.size() <= 300
+        && data.templateId is string && data.templateId.size() >= 1 && data.templateId.size() <= 128
+        && data.templateName is string && data.templateName.size() <= 160
+        && data.status is string && data.status in ['exito', 'error', 'en_transito']
+        && data.attempt is int && data.attempt >= 1 && data.attempt <= 100
+        && data.timestamp is string && data.timestamp.size() >= 1 && data.timestamp.size() <= 64
+        && data.delayAppliedMs is int && data.delayAppliedMs >= 0 && data.delayAppliedMs <= 600000
+        && (data.errorMessage == null || (data.errorMessage is string && data.errorMessage.size() <= 500))
+        && isValidAuditChecks(data.checks)
+        && data.createdAt is timestamp;
+    }
+
+    function ownsParentFolder(parentId) {
+      return parentId == null
+        || (
+          exists(/databases/$(database)/documents/folders/$(parentId))
+          && get(/databases/$(database)/documents/folders/$(parentId)).data.ownerId == request.auth.uid
+        );
+    }
+
+    // --- Collections ---
+    match /folders/{folderId} {
+      allow get: if isSignedIn() && isValidId(folderId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && isOwner(existing().ownerId);
+      allow create: if isVerified()
+        && isValidId(folderId)
+        && isValidFolder(incoming())
+        && incoming().id == folderId
+        && incoming().parentId != folderId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsParentFolder(incoming().parentId);
+      allow update: if isVerified()
+        && isValidId(folderId)
+        && isValidFolder(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().parentId != folderId
+        && (
+          // Action: Edit folder metadata or parent
+          (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'parentId', 'accentColor', 'updatedAt'])
+            && (incoming().parentId == existing().parentId || ownsParentFolder(incoming().parentId)))
+          ||
+          // Action: Detach parent on parent deletion
+          (incoming().diff(existing()).affectedKeys().hasOnly(['parentId', 'updatedAt'])
+            && incoming().parentId == null)
+        );
+      allow delete: if isVerified() && isValidId(folderId) && isOwner(existing().ownerId);
+    }
+
+    match /contacts/{contactId} {
+      allow get: if isSignedIn() && isValidId(contactId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && isOwner(existing().ownerId);
+      allow create: if isVerified()
+        && isValidId(contactId)
+        && isValidContact(incoming())
+        && incoming().id == contactId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(contactId)
+        && isValidContact(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit contact details
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'email', 'company', 'phone', 'role',
+            'department', 'city', 'country', 'address', 'documentId',
+            'customField1', 'customField2', 'customField3',
+            'folderIds', 'status', 'notes', 'updatedAt'
+          ])
+          ||
+          // Action: Update folder assignment only
+          incoming().diff(existing()).affectedKeys().hasOnly(['folderIds', 'updatedAt'])
+          ||
+          // Action: Fix recipient email inline
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+        );
+      allow delete: if isVerified() && isValidId(contactId) && isOwner(existing().ownerId);
+    }
+
+    match /templates/{templateId} {
+      allow get: if isSignedIn() && isValidId(templateId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && isOwner(existing().ownerId);
+      allow create: if isVerified()
+        && isValidId(templateId)
+        && isValidTemplate(incoming())
+        && incoming().id == templateId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(templateId)
+        && isValidTemplate(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'subject', 'body', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(templateId) && isOwner(existing().ownerId);
+    }
+
+    match /auditLogs/{auditLogId} {
+      allow get: if isSignedIn() && isValidId(auditLogId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && isOwner(existing().ownerId);
+      allow create: if isVerified()
+        && isValidId(auditLogId)
+        && isValidAuditLog(incoming())
+        && incoming().id == auditLogId
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

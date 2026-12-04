@@ -1,0 +1,1875 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  I8AuditShield,
+  I8ChevronDown,
+  I8ChevronRight,
+  I8Clock,
+  I8Close,
+  I8Download,
+  I8Edit,
+  I8ErrorCircle,
+  I8FileCheck,
+  I8Folder,
+  I8GmailConnect,
+  I8PanelClose,
+  I8PanelOpen,
+  I8Pause,
+  I8Play,
+  I8Refresh,
+  I8Search,
+  I8SendPlane,
+  I8Stop,
+  I8SuccessCircle,
+  I8UserCheck,
+  I8WarningTriangle,
+} from './Icons8';
+import type {
+  AuditLogEntry,
+  ClientUser,
+  DispatchJob,
+  EmailTemplate,
+  Folder,
+  GmailAccountInfo,
+  QueueState,
+} from '../types';
+import { api } from '../utils/api';
+import { exportAuditLogsToExcel } from '../utils/excel';
+import {
+  validateCampaignRecipients,
+  type CampaignValidationResult,
+} from '../utils/templateVariables';
+
+const CADENCE_SECONDS = 1.5;
+const CADENCE_MS = 1500;
+
+type MonitorTab = 'timeline' | 'errors' | 'in_transit' | 'audit';
+
+type PendingConfirmation =
+  | {
+      kind: 'campaign';
+      recipientCount: number;
+      previewRecipients: Array<{ name: string; email: string }>;
+      templateName: string;
+      templateId: string;
+      estimatedSeconds: number;
+    }
+  | {
+      kind: 'retry';
+      jobIds: string[];
+      recipientCount: number;
+      previewRecipients: Array<{ name: string; email: string }>;
+      estimatedSeconds: number;
+    };
+
+interface SendPanelProps {
+  users: ClientUser[];
+  folders: Folder[];
+  templates: EmailTemplate[];
+  queue: QueueState;
+  auditLogs: AuditLogEntry[];
+  preselectedFolderId: string | null;
+  onClearPreselectedFolder: () => void;
+  onGoToTemplates: () => void;
+  onGoToConnection: () => void;
+  onFixMissingFields: (missingMap: Record<string, string[]>) => void;
+  gmailAccount: GmailAccountInfo | null;
+  gmailToken: string | null;
+  onConnectGmail: () => Promise<void>;
+  onNotify: (message: string, tone?: 'success' | 'error' | 'info') => void;
+}
+
+function formatClock(iso: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return d.toLocaleTimeString('es-ES', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function formatDateTime(iso: string): string {
+  const d = new Date(iso);
+  return `${d.toLocaleDateString('es-ES')} ${d.toLocaleTimeString('es-ES', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })}`;
+}
+
+function stripHtmlTags(raw: string): string {
+  return raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export function SendPanel({
+  users,
+  folders,
+  templates,
+  queue,
+  auditLogs,
+  preselectedFolderId,
+  onClearPreselectedFolder,
+  onGoToTemplates,
+  onGoToConnection,
+  onFixMissingFields,
+  gmailAccount,
+  gmailToken,
+  onConnectGmail,
+  onNotify,
+}: SendPanelProps) {
+  const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [selectedUserIds, setSelectedUserIds] = useState<Set<string>>(
+    new Set(),
+  );
+  const [includeSubfolders, setIncludeSubfolders] = useState(true);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
+    templates[0]?.id ?? '',
+  );
+  const [recipientSearch, setRecipientSearch] = useState('');
+  const [activeTab, setActiveTab] = useState<MonitorTab>('timeline');
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditStatusFilter, setAuditStatusFilter] = useState<
+    'all' | 'exito' | 'error' | 'en_transito'
+  >('all');
+  const [isLaunching, setIsLaunching] = useState(false);
+
+  // Explicit user confirmation dialog before sending/retrying real Gmail messages
+  const [pendingConfirmation, setPendingConfirmation] =
+    useState<PendingConfirmation | null>(null);
+
+  // Blocking missing-field error dialog when any recipient lacks required template fields
+  const [validationErrorModal, setValidationErrorModal] =
+    useState<CampaignValidationResult | null>(null);
+
+  // Collapsible drawers & accordions so nothing wastes viewport space
+  const [configOpen, setConfigOpen] = useState(true);
+  const [foldersSectionOpen, setFoldersSectionOpen] = useState(true);
+  const [usersSectionOpen, setUsersSectionOpen] = useState(false);
+  const [templateSectionOpen, setTemplateSectionOpen] = useState(true);
+  const [kpiOpen, setKpiOpen] = useState(true);
+
+  const [fixingRecipientId, setFixingRecipientId] = useState<string | null>(
+    null,
+  );
+  const [fixingEmailValue, setFixingEmailValue] = useState('');
+  const [remainingMs, setRemainingMs] = useState<number>(0);
+
+  const isGmailConnected = Boolean(gmailAccount && gmailToken);
+
+  useEffect(() => {
+    if (preselectedFolderId) {
+      setSelectedFolderIds(new Set([preselectedFolderId]));
+      setSelectedUserIds(new Set());
+      setConfigOpen(true);
+      setFoldersSectionOpen(true);
+      onClearPreselectedFolder();
+    }
+  }, [preselectedFolderId, onClearPreselectedFolder]);
+
+  useEffect(() => {
+    if (!selectedTemplateId && templates.length > 0) {
+      setSelectedTemplateId(templates[0].id);
+    }
+  }, [templates, selectedTemplateId]);
+
+  useEffect(() => {
+    if (!queue.isRunning || queue.isPaused || !queue.nextDispatchAt) {
+      setRemainingMs(0);
+      return;
+    }
+    const targetMs = new Date(queue.nextDispatchAt).getTime();
+    const updateTick = () => {
+      const diff = Math.max(0, targetMs - Date.now());
+      setRemainingMs(diff);
+    };
+    updateTick();
+    const interval = setInterval(updateTick, 100);
+    return () => clearInterval(interval);
+  }, [queue.isRunning, queue.isPaused, queue.nextDispatchAt]);
+
+  const resolvedFolderSet = useMemo(() => {
+    const result = new Set<string>(selectedFolderIds);
+    if (!includeSubfolders) return result;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const f of folders) {
+        if (f.parentId && result.has(f.parentId) && !result.has(f.id)) {
+          result.add(f.id);
+          changed = true;
+        }
+      }
+    }
+    return result;
+  }, [selectedFolderIds, folders, includeSubfolders]);
+
+  const resolvedRecipients = useMemo(() => {
+    return users.filter(
+      (u) =>
+        selectedUserIds.has(u.id) ||
+        u.folderIds.some((fid) => resolvedFolderSet.has(fid)),
+    );
+  }, [users, selectedUserIds, resolvedFolderSet]);
+
+  const filteredContacts = useMemo(() => {
+    const q = recipientSearch.trim().toLowerCase();
+    if (!q) return users;
+    return users.filter(
+      (u) =>
+        u.fullName.toLowerCase().includes(q) ||
+        u.email.toLowerCase().includes(q) ||
+        u.company.toLowerCase().includes(q),
+    );
+  }, [users, recipientSearch]);
+
+  const selectedTemplate = useMemo(
+    () => templates.find((t) => t.id === selectedTemplateId) ?? null,
+    [templates, selectedTemplateId],
+  );
+
+  const liveValidation = useMemo<CampaignValidationResult | null>(() => {
+    if (!selectedTemplate || resolvedRecipients.length === 0) return null;
+    return validateCampaignRecipients(
+      resolvedRecipients,
+      selectedTemplate,
+      folders,
+      users,
+    );
+  }, [resolvedRecipients, selectedTemplate, folders, users]);
+
+  const deliveredJobs = useMemo(
+    () => queue.jobs.filter((j) => j.status === 'entregado'),
+    [queue.jobs],
+  );
+  const errorJobs = useMemo(
+    () => queue.jobs.filter((j) => j.status === 'error'),
+    [queue.jobs],
+  );
+  const notArrivedJobs = useMemo(
+    () =>
+      queue.jobs.filter(
+        (j) =>
+          j.status === 'en_transito' ||
+          j.status === 'pendiente' ||
+          j.status === 'enviando',
+      ),
+    [queue.jobs],
+  );
+  const inTransitOnlyCount = useMemo(
+    () => queue.jobs.filter((j) => j.status === 'en_transito').length,
+    [queue.jobs],
+  );
+  const currentJob = useMemo(
+    () => queue.jobs.find((j) => j.id === queue.currentJobId) ?? null,
+    [queue.jobs, queue.currentJobId],
+  );
+
+  const filteredAuditLogs = useMemo(() => {
+    const q = auditSearch.trim().toLowerCase();
+    return auditLogs.filter((log) => {
+      if (auditStatusFilter !== 'all' && log.status !== auditStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        log.id.toLowerCase().includes(q) ||
+        log.recipientName.toLowerCase().includes(q) ||
+        log.recipientEmail.toLowerCase().includes(q) ||
+        log.templateId.toLowerCase().includes(q) ||
+        log.templateName.toLowerCase().includes(q) ||
+        (log.errorMessage ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [auditLogs, auditSearch, auditStatusFilter]);
+
+  const toggleFolderSelection = (id: string) => {
+    setSelectedFolderIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleUserSelection = (id: string) => {
+    setSelectedUserIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const ensureGmailReady = (): boolean => {
+    if (!gmailToken || !gmailAccount) {
+      onNotify(
+        'Conecta tu cuenta de Google Gmail en el bloque Conexión antes de enviar correos.',
+        'error',
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const requestStartDispatch = () => {
+    if (!selectedTemplate) {
+      onNotify('Selecciona una plantilla guardada antes de iniciar.', 'error');
+      return;
+    }
+    if (resolvedRecipients.length === 0) {
+      onNotify(
+        'Elige al menos un usuario o una carpeta con contactos.',
+        'error',
+      );
+      return;
+    }
+
+    // Strict check BEFORE sending any email: if 1 or more recipients lack any field used in the template, block ALL emails and show exact missing places
+    const validation = validateCampaignRecipients(
+      resolvedRecipients,
+      selectedTemplate,
+      folders,
+      users,
+    );
+    if (!validation.valid) {
+      setValidationErrorModal(validation);
+      onNotify(
+        `Error de envío: ${validation.issues.length} contacto(s) tienen campos sin llenar. No se envió ningún correo.`,
+        'error',
+      );
+      return;
+    }
+
+    if (!ensureGmailReady()) return;
+
+    setPendingConfirmation({
+      kind: 'campaign',
+      recipientCount: resolvedRecipients.length,
+      previewRecipients: resolvedRecipients.slice(0, 5).map((r) => ({
+        name: r.fullName || 'Sin nombre',
+        email: r.email || '(Sin correo)',
+      })),
+      templateName: selectedTemplate.name,
+      templateId: selectedTemplate.id,
+      estimatedSeconds: Math.ceil(resolvedRecipients.length * CADENCE_SECONDS),
+    });
+  };
+
+  const requestRetryJobs = (jobsToRetry: DispatchJob[]) => {
+    if (!ensureGmailReady()) return;
+    if (jobsToRetry.length === 0) return;
+    setPendingConfirmation({
+      kind: 'retry',
+      jobIds: jobsToRetry.map((j) => j.id),
+      recipientCount: jobsToRetry.length,
+      previewRecipients: jobsToRetry.slice(0, 5).map((j) => ({
+        name: j.recipientName || 'Sin nombre',
+        email: j.recipientEmail || '(Sin correo)',
+      })),
+      estimatedSeconds: Math.ceil(jobsToRetry.length * CADENCE_SECONDS),
+    });
+  };
+
+  const handleConfirmPendingAction = async () => {
+    if (!pendingConfirmation || !gmailToken || !gmailAccount) return;
+    setIsLaunching(true);
+    try {
+      if (pendingConfirmation.kind === 'campaign') {
+        const res = await api.startDispatch(
+          {
+            userIds: Array.from(selectedUserIds),
+            folderIds: Array.from(selectedFolderIds),
+            templateId: selectedTemplateId,
+            includeSubfolders,
+            senderEmail: gmailAccount.email,
+          },
+          gmailToken,
+        );
+        setActiveTab('timeline');
+        onNotify(
+          `Cola iniciada (${res.campaignId}): ${res.totalQueued} correos saldrán desde ${gmailAccount.email} cada 1.5 segundos.`,
+          'success',
+        );
+      } else {
+        const res = await api.retryJobs(
+          pendingConfirmation.jobIds,
+          gmailToken,
+          gmailAccount.email,
+        );
+        setActiveTab('timeline');
+        onNotify(
+          `${res.retriedCount} correos reingresados a la cola de 1.5 segundos.`,
+          'success',
+        );
+      }
+      setPendingConfirmation(null);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'No se pudo iniciar el envío.',
+        'error',
+      );
+    } finally {
+      setIsLaunching(false);
+    }
+  };
+
+  const handleResumeQueue = async () => {
+    if (!ensureGmailReady() || !gmailToken || !gmailAccount) return;
+    try {
+      await api.resumeDispatch(gmailToken, gmailAccount.email);
+      onNotify('Cola de envío reanudada.', 'info');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'No se pudo reanudar la cola.',
+        'error',
+      );
+    }
+  };
+
+  const handleSaveFixedEmailAndRetry = async (job: DispatchJob) => {
+    if (!fixingEmailValue.trim()) return;
+    if (!ensureGmailReady()) return;
+    try {
+      await api.updateUser(job.recipientId, { email: fixingEmailValue.trim() });
+      const updatedJob: DispatchJob = {
+        ...job,
+        recipientEmail: fixingEmailValue.trim(),
+      };
+      setFixingRecipientId(null);
+      setFixingEmailValue('');
+      requestRetryJobs([updatedJob]);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Error al actualizar el correo.',
+        'error',
+      );
+    }
+  };
+
+  const handleConfirmTransit = async (
+    job: DispatchJob,
+    outcome: 'entregado' | 'error',
+  ) => {
+    try {
+      await api.confirmTransit(job.id, outcome);
+      onNotify(
+        outcome === 'entregado'
+          ? `Entrega confirmada y auditada para ${job.recipientEmail}.`
+          : `Marcado como error de entrega para ${job.recipientEmail}.`,
+        outcome === 'entregado' ? 'success' : 'info',
+      );
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'No se pudo actualizar estado.',
+        'error',
+      );
+    }
+  };
+
+  const totalEstimatedSeconds = Number(
+    (resolvedRecipients.length * CADENCE_SECONDS).toFixed(1),
+  );
+  const countdownProgress =
+    queue.isRunning && !queue.isPaused && queue.nextDispatchAt
+      ? Math.min(100, Math.max(0, ((CADENCE_MS - remainingMs) / CADENCE_MS) * 100))
+      : 0;
+
+  return (
+    <div className="flex flex-col h-full min-h-0 bg-white">
+      {/* Top Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-3 px-6 py-3.5 bg-white border-b border-[#CBD5E1] shrink-0">
+        <div className="flex flex-wrap items-center gap-3 min-w-0 pl-10 lg:pl-0">
+          <button
+            type="button"
+            onClick={() => setConfigOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 h-9 px-3 text-[13px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] hover:border-[#0F172A] rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            {configOpen ? (
+              <I8PanelClose className="h-4 w-4" />
+            ) : (
+              <I8PanelOpen className="h-4 w-4" />
+            )}
+            <span>Configurar ({resolvedRecipients.length})</span>
+          </button>
+
+          <div className="min-w-0">
+            <h1 className="text-[18px] font-bold tracking-tight text-[#0F172A] leading-tight">
+              Enviar
+            </h1>
+            <div className="text-[12px] text-[#64748B] flex flex-wrap items-center gap-1.5">
+              <span>Intervalo 1.5 s / correo</span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums text-[#0F172A] font-medium">
+                {auditLogs.length} auditorías
+              </span>
+              <span aria-hidden="true">·</span>
+              {isGmailConnected ? (
+                <button
+                  type="button"
+                  onClick={onGoToConnection}
+                  className="font-mono text-[#16A34A] font-medium hover:underline"
+                >
+                  {gmailAccount?.email}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onGoToConnection}
+                  className="text-[#DC2626] font-medium hover:underline"
+                >
+                  Gmail sin conectar
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Queue Runtime Controls */}
+        <div className="flex flex-wrap items-center gap-2">
+          {!isGmailConnected && (
+            <button
+              type="button"
+              onClick={() => void onConnectGmail()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-semibold text-[#0F172A] bg-white border border-[#0F172A] rounded-lg hover:opacity-80 whitespace-nowrap shrink-0"
+            >
+              <I8GmailConnect className="h-4 w-4" />
+              Conectar Gmail
+            </button>
+          )}
+
+          {queue.isRunning && !queue.isPaused && (
+            <button
+              type="button"
+              onClick={() => void api.pauseDispatch()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A] whitespace-nowrap shrink-0"
+            >
+              <I8Pause className="h-4 w-4" />
+              Pausar
+            </button>
+          )}
+
+          {queue.isPaused && (
+            <button
+              type="button"
+              onClick={() => void handleResumeQueue()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] whitespace-nowrap shrink-0"
+            >
+              <I8Play className="h-4 w-4" />
+              Reanudar
+            </button>
+          )}
+
+          {(queue.isRunning || queue.isPaused) && (
+            <button
+              type="button"
+              onClick={() => void api.cancelDispatch()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#DC2626] bg-white border border-[#FCA5A5] rounded-lg hover:border-[#DC2626] whitespace-nowrap shrink-0"
+            >
+              <I8Stop className="h-4 w-4" />
+              Detener
+            </button>
+          )}
+
+          {errorJobs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => requestRetryJobs(errorJobs)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#DC2626] bg-white border border-[#FCA5A5] rounded-lg hover:border-[#DC2626] whitespace-nowrap shrink-0"
+            >
+              <I8Refresh className="h-4 w-4" />
+              Reenviar fallidos ({errorJobs.length})
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Main Split Workspace with Collapsible Configurator Panel */}
+      <div className="flex-1 flex min-h-0 overflow-hidden bg-white">
+        {configOpen && (
+          <aside className="w-[340px] max-w-[90vw] shrink-0 border-r border-[#CBD5E1] bg-white flex flex-col min-h-0">
+            <div className="px-4 py-2.5 border-b border-[#CBD5E1] bg-white flex items-center justify-between text-[12px] font-semibold text-[#475569] shrink-0">
+              <span>Configuración del lote</span>
+              <button
+                type="button"
+                onClick={() => setConfigOpen(false)}
+                className="p-1 rounded bg-white border border-transparent hover:border-[#CBD5E1]"
+                aria-label="Contraer configuración"
+              >
+                <I8Close className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-[#CBD5E1] bg-white">
+              {/* Accordion 1: Carpetas */}
+              <div className="bg-white">
+                <button
+                  type="button"
+                  onClick={() => setFoldersSectionOpen((v) => !v)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left bg-white"
+                >
+                  <span className="flex items-center gap-2 text-[13px] font-semibold text-[#0F172A]">
+                    {foldersSectionOpen ? (
+                      <I8ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <I8ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    1. Carpetas
+                  </span>
+                  <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                    {selectedFolderIds.size} sel.
+                  </span>
+                </button>
+
+                {foldersSectionOpen && (
+                  <div className="px-4 pb-4 space-y-2 bg-white">
+                    <label className="inline-flex items-center gap-1.5 text-[12px] text-[#475569] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includeSubfolders}
+                        onChange={(e) => setIncludeSubfolders(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-[#0F172A]"
+                      />
+                      Incluir subcarpetas
+                    </label>
+
+                    {folders.length === 0 ? (
+                      <p className="text-[12px] text-[#64748B]">
+                        No hay carpetas creadas.
+                      </p>
+                    ) : (
+                      <div className="space-y-1">
+                        {folders.map((folder) => {
+                          const checked = selectedFolderIds.has(folder.id);
+                          const count = users.filter((u) =>
+                            u.folderIds.includes(folder.id),
+                          ).length;
+                          return (
+                            <label
+                              key={folder.id}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border cursor-pointer transition-colors bg-white ${
+                                checked
+                                  ? 'border-[#0F172A]'
+                                  : 'border-[#E2E8F0] hover:border-[#94A3B8]'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    toggleFolderSelection(folder.id)
+                                  }
+                                  className="h-3.5 w-3.5 accent-[#0F172A] shrink-0"
+                                />
+                                <I8Folder className="h-4 w-4 shrink-0" />
+                                <span className="text-[12px] font-medium text-[#0F172A] truncate">
+                                  {folder.name}
+                                </span>
+                              </span>
+                              <span className="font-mono text-[11px] tabular-nums text-[#64748B] shrink-0">
+                                {count}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Accordion 2: Destinatarios individuales */}
+              <div className="bg-white">
+                <button
+                  type="button"
+                  onClick={() => setUsersSectionOpen((v) => !v)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left bg-white"
+                >
+                  <span className="flex items-center gap-2 text-[13px] font-semibold text-[#0F172A]">
+                    {usersSectionOpen ? (
+                      <I8ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <I8ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    2. Individuales
+                  </span>
+                  <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                    {selectedUserIds.size} sel.
+                  </span>
+                </button>
+
+                {usersSectionOpen && (
+                  <div className="px-4 pb-4 space-y-2 bg-white">
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <I8Search className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={recipientSearch}
+                          onChange={(e) => setRecipientSearch(e.target.value)}
+                          placeholder="Filtrar contactos..."
+                          className="w-full h-8 pl-8 pr-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
+                        />
+                      </div>
+                      {selectedUserIds.size > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedUserIds(new Set())}
+                          className="text-[11px] text-[#0F172A] font-medium hover:underline shrink-0"
+                        >
+                          Limpiar
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="max-h-44 overflow-y-auto border border-[#CBD5E1] rounded-lg divide-y divide-[#E2E8F0] bg-white">
+                      {filteredContacts.map((user) => {
+                        const viaFolder = user.folderIds.some((fid) =>
+                          resolvedFolderSet.has(fid),
+                        );
+                        const checked =
+                          selectedUserIds.has(user.id) || viaFolder;
+                        return (
+                          <label
+                            key={user.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[12px] cursor-pointer bg-white"
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={viaFolder}
+                                onChange={() => toggleUserSelection(user.id)}
+                                className="h-3.5 w-3.5 accent-[#0F172A] shrink-0"
+                              />
+                              <span className="min-w-0">
+                                <span className="block font-medium text-[#0F172A] truncate">
+                                  {user.fullName || 'Sin nombre'}
+                                </span>
+                                <span className="block font-mono text-[11px] text-[#64748B] truncate">
+                                  {user.email || 'Sin correo'}
+                                </span>
+                              </span>
+                            </span>
+                            {viaFolder && (
+                              <span className="text-[10px] font-medium text-[#16A34A] shrink-0">
+                                Carpeta
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Accordion 3: Plantilla de correo */}
+              <div className="bg-white">
+                <button
+                  type="button"
+                  onClick={() => setTemplateSectionOpen((v) => !v)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left bg-white"
+                >
+                  <span className="flex items-center gap-2 text-[13px] font-semibold text-[#0F172A]">
+                    {templateSectionOpen ? (
+                      <I8ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <I8ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    3. Plantilla
+                  </span>
+                  <span className="font-mono text-[11px] text-[#64748B] truncate max-w-[120px]">
+                    {selectedTemplate?.id ?? 'Ninguna'}
+                  </span>
+                </button>
+
+                {templateSectionOpen && (
+                  <div className="px-4 pb-4 bg-white">
+                    {templates.length === 0 ? (
+                      <div className="p-3 rounded-lg border border-[#CBD5E1] bg-white text-[12px] text-[#475569]">
+                        <p>No existen plantillas guardadas.</p>
+                        <button
+                          type="button"
+                          onClick={onGoToTemplates}
+                          className="mt-1.5 text-[#0F172A] font-semibold underline"
+                        >
+                          Ir a Plantillas
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <select
+                          value={selectedTemplateId}
+                          onChange={(e) => setSelectedTemplateId(e.target.value)}
+                          className="w-full h-9 px-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-lg text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
+                        >
+                          {templates.map((tpl) => (
+                            <option key={tpl.id} value={tpl.id}>
+                              {tpl.id} · {tpl.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        {selectedTemplate && (
+                          <div className="p-2.5 rounded-lg bg-white border border-[#E2E8F0] text-[11px] space-y-1">
+                            <div className="font-semibold text-[#0F172A] truncate">
+                              {selectedTemplate.subject}
+                            </div>
+                            <p className="text-[#64748B] line-clamp-2">
+                              {stripHtmlTags(selectedTemplate.body)}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Pinned Launch Footer inside Configurator */}
+            <div className="p-4 border-t border-[#CBD5E1] bg-white space-y-2.5 shrink-0">
+              {liveValidation && !liveValidation.valid && (
+                <div className="p-2.5 rounded-lg border border-[#DC2626] bg-white text-[11px] text-[#DC2626] space-y-1">
+                  <div className="font-semibold flex items-center justify-between gap-2">
+                    <span>
+                      Bloqueado: {liveValidation.issues.length} contacto(s) con{' '}
+                      {liveValidation.totalMissingCells} celda(s) vacías
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setValidationErrorModal(liveValidation)}
+                    className="font-semibold underline text-[#DC2626] hover:opacity-80"
+                  >
+                    Ver exactamente dónde falta llenar
+                  </button>
+                </div>
+              )}
+
+              {!isGmailConnected && (
+                <div className="p-2.5 rounded-lg border border-[#CBD5E1] bg-white text-[11px] text-[#475569] flex items-center justify-between gap-2">
+                  <span>Conecta Google Gmail para enviar</span>
+                  <button
+                    type="button"
+                    onClick={onGoToConnection}
+                    className="font-semibold text-[#0F172A] underline shrink-0"
+                  >
+                    Conexión
+                  </button>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="text-[#475569]">
+                  Destinatarios únicos ({resolvedRecipients.length})
+                </span>
+                <span className="font-mono text-[#0F172A] font-medium tabular-nums">
+                  {totalEstimatedSeconds >= 60
+                    ? `${Math.floor(totalEstimatedSeconds / 60)}m ${Math.round(totalEstimatedSeconds % 60)}s`
+                    : `${totalEstimatedSeconds} s`}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                disabled={
+                  isLaunching ||
+                  queue.isRunning ||
+                  resolvedRecipients.length === 0 ||
+                  !selectedTemplateId
+                }
+                onClick={requestStartDispatch}
+                className="w-full h-10 inline-flex items-center justify-center gap-2 px-4 text-[13px] font-semibold text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] disabled:opacity-40 transition-colors"
+              >
+                <I8SendPlane className="h-4 w-4" />
+                {queue.isRunning
+                  ? 'Cola en ejecución...'
+                  : isLaunching
+                    ? 'Programando...'
+                    : 'Iniciar envío secuencial'}
+              </button>
+            </div>
+          </aside>
+        )}
+
+        {/* RIGHT COLUMN: Collapsible Summary + Live Timeline / Errors / Pending / Internal Audit */}
+        <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-white overflow-hidden">
+          <div className="px-6 py-3.5 bg-white border-b border-[#CBD5E1] shrink-0 space-y-3">
+            {/* Collapsible KPI Summary */}
+            <div>
+              <button
+                type="button"
+                onClick={() => setKpiOpen((v) => !v)}
+                className="flex items-center gap-1.5 text-[12px] font-semibold text-[#475569] hover:text-[#0F172A]"
+              >
+                {kpiOpen ? (
+                  <I8ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <I8ChevronRight className="h-3.5 w-3.5" />
+                )}
+                <span>Resumen del lote</span>
+                {!kpiOpen && (
+                  <span className="font-mono text-[11px] text-[#64748B] tabular-nums ml-1">
+                    · {deliveredJobs.length} OK · {errorJobs.length} err ·{' '}
+                    {notArrivedJobs.length} pendientes
+                  </span>
+                )}
+              </button>
+
+              {kpiOpen && (
+                <div className="mt-2.5 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#CBD5E1] border border-[#CBD5E1] rounded-lg bg-white px-2 py-2">
+                  <div className="px-3 py-1 bg-white">
+                    <div className="text-[11px] text-[#64748B]">Entregados</div>
+                    <div className="font-mono text-[20px] font-semibold text-[#16A34A] tabular-nums">
+                      {deliveredJobs.length}
+                    </div>
+                  </div>
+                  <div className="px-3 py-1 bg-white">
+                    <div className="text-[11px] text-[#64748B]">
+                      Errores de envío
+                    </div>
+                    <div className="font-mono text-[20px] font-semibold text-[#DC2626] tabular-nums">
+                      {errorJobs.length}
+                    </div>
+                  </div>
+                  <div className="px-3 py-1 bg-white">
+                    <div className="text-[11px] text-[#64748B]">
+                      Aún no llegan
+                    </div>
+                    <div className="font-mono text-[20px] font-semibold text-[#D97706] tabular-nums">
+                      {notArrivedJobs.length}
+                    </div>
+                  </div>
+                  <div className="px-3 py-1 bg-white">
+                    <div className="text-[11px] text-[#64748B]">
+                      Auditorías en BD
+                    </div>
+                    <div className="font-mono text-[20px] font-semibold text-[#0F172A] tabular-nums">
+                      {auditLogs.length}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Live 5-Second Delay Timer Bar */}
+            {(queue.isRunning || queue.isPaused) && currentJob && (
+              <div className="p-3 rounded-lg border border-[#0F172A] bg-white">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <I8Clock className="h-4 w-4 shrink-0" />
+                    <span className="font-semibold text-[#0F172A] truncate">
+                      {queue.isPaused ? 'En pausa:' : 'Procesando:'}{' '}
+                      {currentJob.recipientName}
+                    </span>
+                    <span className="font-mono text-[11px] text-[#64748B] truncate">
+                      {currentJob.recipientEmail}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[12px] font-semibold text-[#0F172A] tabular-nums shrink-0">
+                    {queue.isPaused
+                      ? 'PAUSADO'
+                      : `${(remainingMs / 1000).toFixed(1)} s restantes`}
+                  </div>
+                </div>
+                <div className="mt-2 h-1.5 w-full rounded-full border border-[#CBD5E1] bg-white overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-[#1E3A8A] via-[#2563EB] to-[#38BDF8] transition-all duration-100"
+                    style={{ width: `${countdownProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Segmented Navigation Tabs */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-white border border-[#CBD5E1] rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('timeline')}
+                  className={`px-3 py-1.5 text-[12px] font-medium rounded-md transition-colors whitespace-nowrap bg-white ${
+                    activeTab === 'timeline'
+                      ? 'text-[#0F172A] font-semibold border border-[#0F172A]'
+                      : 'text-[#64748B] hover:text-[#0F172A] border border-transparent'
+                  }`}
+                >
+                  Línea de tiempo ({queue.jobs.length})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('errors')}
+                  className={`px-3 py-1.5 text-[12px] font-medium rounded-md transition-colors whitespace-nowrap bg-white ${
+                    activeTab === 'errors'
+                      ? 'text-[#DC2626] font-semibold border border-[#DC2626]'
+                      : 'text-[#64748B] hover:text-[#0F172A] border border-transparent'
+                  }`}
+                >
+                  Errores de envío ({errorJobs.length})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('in_transit')}
+                  className={`px-3 py-1.5 text-[12px] font-medium rounded-md transition-colors whitespace-nowrap bg-white ${
+                    activeTab === 'in_transit'
+                      ? 'text-[#D97706] font-semibold border border-[#D97706]'
+                      : 'text-[#64748B] hover:text-[#0F172A] border border-transparent'
+                  }`}
+                >
+                  Aún no llegan ({notArrivedJobs.length})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('audit')}
+                  className={`px-3 py-1.5 text-[12px] font-medium rounded-md transition-colors whitespace-nowrap bg-white ${
+                    activeTab === 'audit'
+                      ? 'text-[#0F172A] font-semibold border border-[#0F172A]'
+                      : 'text-[#64748B] hover:text-[#0F172A] border border-transparent'
+                  }`}
+                >
+                  Auditoría interna ({auditLogs.length})
+                </button>
+              </div>
+
+              {activeTab === 'audit' && auditLogs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    exportAuditLogsToExcel(filteredAuditLogs);
+                    onNotify(
+                      'Registro de auditoría exportado a Excel.',
+                      'success',
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A] whitespace-nowrap shrink-0"
+                >
+                  <I8Download className="h-4 w-4" />
+                  Exportar auditoría
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Tab Content Body */}
+          <div className="flex-1 overflow-y-auto p-6 bg-white">
+            {activeTab === 'timeline' && (
+              <>
+                {queue.jobs.length === 0 ? (
+                  <div className="bg-white border border-[#CBD5E1] rounded-xl p-12 text-center">
+                    <I8Clock className="h-9 w-9 mx-auto" />
+                    <h3 className="mt-3 text-[15px] font-semibold text-[#0F172A]">
+                      Línea de tiempo sin envíos activos
+                    </h3>
+                    <p className="mt-1 text-[13px] text-[#64748B] max-w-md mx-auto">
+                      Conecta tu cuenta de Google Gmail en Conexión, elige carpetas o destinatarios, selecciona una plantilla e inicia el envío secuencial cada 1.5 segundos.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="bg-white border border-[#CBD5E1] rounded-xl p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-4 mb-5 border-b border-[#E2E8F0]">
+                      <div className="text-[13px] text-[#475569]">
+                        <span className="font-mono font-semibold text-[#0F172A]">
+                          {queue.activeCampaignId}
+                        </span>
+                        <span className="mx-2 text-[#CBD5E1]">·</span>
+                        <span>
+                          Plantilla:{' '}
+                          <strong className="font-semibold text-[#0F172A]">
+                            {queue.activeTemplateName}
+                          </strong>{' '}
+                          <span className="font-mono text-[12px] text-[#64748B]">
+                            ({queue.activeTemplateId})
+                          </span>
+                        </span>
+                      </div>
+                      <div className="font-mono text-[12px] text-[#64748B] tabular-nums">
+                        Inicio: {formatClock(queue.startedAt)}
+                      </div>
+                    </div>
+
+                    <ol className="relative space-y-4">
+                      {queue.jobs.map((job, idx) => {
+                        const isLast = idx === queue.jobs.length - 1;
+                        return (
+                          <li key={job.id} className="relative pl-9">
+                            {!isLast && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute left-[11px] top-7 bottom-[-20px] w-px bg-[#CBD5E1]"
+                              />
+                            )}
+
+                            <span className="absolute left-0 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-white border border-[#CBD5E1]">
+                              {job.status === 'entregado' && (
+                                <I8SuccessCircle className="h-4 w-4" />
+                              )}
+                              {job.status === 'error' && (
+                                <I8ErrorCircle className="h-4 w-4" />
+                              )}
+                              {job.status === 'en_transito' && (
+                                <I8WarningTriangle className="h-4 w-4" />
+                              )}
+                              {job.status === 'enviando' && (
+                                <I8Clock className="h-4 w-4" />
+                              )}
+                              {job.status === 'pendiente' && (
+                                <span className="font-mono text-[10px] font-semibold text-[#64748B] tabular-nums">
+                                  {idx + 1}
+                                </span>
+                              )}
+                            </span>
+
+                            <div className="p-3.5 rounded-lg border border-[#CBD5E1] bg-white flex flex-wrap items-start justify-between gap-3">
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2 text-[13px]">
+                                  <span className="font-semibold text-[#0F172A]">
+                                    {job.recipientName}
+                                  </span>
+                                  <span className="font-mono text-[12px] text-[#334155]">
+                                    {job.recipientEmail || '(Sin correo)'}
+                                  </span>
+                                  <span
+                                    className="text-[#CBD5E1]"
+                                    aria-hidden="true"
+                                  >
+                                    ·
+                                  </span>
+                                  <span className="text-[12px] text-[#64748B]">
+                                    {job.folderName}
+                                  </span>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                                  <span
+                                    className={`font-medium ${
+                                      job.status === 'entregado'
+                                        ? 'text-[#16A34A]'
+                                        : job.status === 'error'
+                                          ? 'text-[#DC2626]'
+                                          : job.status === 'en_transito'
+                                            ? 'text-[#D97706]'
+                                            : job.status === 'enviando'
+                                              ? 'text-[#0F172A]'
+                                              : 'text-[#64748B]'
+                                    }`}
+                                  >
+                                    {job.status === 'entregado'
+                                      ? 'Enviado y auditado'
+                                      : job.status === 'error'
+                                        ? 'Error de envío'
+                                        : job.status === 'en_transito'
+                                          ? 'En tránsito — aún sin confirmación'
+                                          : job.status === 'enviando'
+                                            ? 'Enviando (cadencia 1.5 s)'
+                                            : `En espera · turno #${idx + 1}`}
+                                  </span>
+                                  <span
+                                    className="text-[#CBD5E1]"
+                                    aria-hidden="true"
+                                  >
+                                    ·
+                                  </span>
+                                  <span className="font-mono text-[#64748B] tabular-nums">
+                                    Intento #{job.attempt}
+                                  </span>
+                                  {job.auditId && (
+                                    <>
+                                      <span
+                                        className="text-[#CBD5E1]"
+                                        aria-hidden="true"
+                                      >
+                                        ·
+                                      </span>
+                                      <span className="font-mono text-[#475569]">
+                                        Auditoría {job.auditId}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+
+                                {job.errorMessage && (
+                                  <p className="text-[12px] text-[#DC2626]">
+                                    {job.errorMessage}
+                                  </p>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="font-mono text-[12px] text-[#64748B] tabular-nums">
+                                  {job.dispatchedAt
+                                    ? formatClock(job.dispatchedAt)
+                                    : job.status === 'enviando'
+                                      ? `${(remainingMs / 1000).toFixed(1)} s`
+                                      : `+${(idx + 1) * 5} s`}
+                                </span>
+
+                                {job.status === 'error' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => requestRetryJobs([job])}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[12px] font-medium text-[#DC2626] bg-white border border-[#FCA5A5] rounded-md hover:border-[#DC2626]"
+                                  >
+                                    <I8Refresh className="h-3.5 w-3.5" />
+                                    Reenviar
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  </div>
+                )}
+              </>
+            )}
+
+            {activeTab === 'errors' && (
+              <div className="space-y-4">
+                {errorJobs.length === 0 ? (
+                  <div className="bg-white border border-[#CBD5E1] rounded-xl p-12 text-center">
+                    <I8SuccessCircle className="h-9 w-9 mx-auto" />
+                    <h3 className="mt-3 text-[15px] font-semibold text-[#0F172A]">
+                      Sin errores de envío registrados en el lote actual
+                    </h3>
+                    <p className="mt-1 text-[13px] text-[#64748B]">
+                      Cuando un correo falle por formato, rechazo o sesión expirada, aparecerá aquí para corregirlo y reenviarlo.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-[#FCA5A5] rounded-xl px-5 py-3.5">
+                      <div className="text-[13px] text-[#334155]">
+                        <strong className="font-semibold text-[#DC2626] tabular-nums">
+                          {errorJobs.length} correos no entregados
+                        </strong>
+                        <span className="mx-2 text-[#CBD5E1]">·</span>
+                        <span className="text-[#64748B]">
+                          Corrige el correo y reenvía respetando la cola de 1.5 s.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => requestRetryJobs(errorJobs)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-[13px] font-medium text-white bg-[#DC2626] border border-[#DC2626] rounded-lg hover:bg-[#B91C1C] whitespace-nowrap shrink-0"
+                      >
+                        <I8Refresh className="h-4 w-4" />
+                        Reenviar todos ({errorJobs.length})
+                      </button>
+                    </div>
+
+                    <div className="space-y-3">
+                      {errorJobs.map((job) => {
+                        const isFixing = fixingRecipientId === job.id;
+                        return (
+                          <div
+                            key={job.id}
+                            className="bg-white border border-[#CBD5E1] rounded-xl p-4 space-y-3"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex flex-wrap items-center gap-2 text-[14px]">
+                                  <I8ErrorCircle className="h-4 w-4 shrink-0" />
+                                  <span className="font-semibold text-[#0F172A]">
+                                    {job.recipientName}
+                                  </span>
+                                  <span className="font-mono text-[12px] text-[#DC2626]">
+                                    {job.recipientEmail || '(Correo vacío)'}
+                                  </span>
+                                </div>
+                                <p className="text-[13px] text-[#475569]">
+                                  {job.errorMessage}
+                                </p>
+                                <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#64748B] font-mono tabular-nums">
+                                  <span>Plantilla: {job.templateId}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>Intento #{job.attempt}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>Hora: {formatClock(job.dispatchedAt)}</span>
+                                  {job.auditId && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{job.auditId}</span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFixingRecipientId(isFixing ? null : job.id);
+                                    setFixingEmailValue(job.recipientEmail);
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A]"
+                                >
+                                  <I8Edit className="h-4 w-4" />
+                                  Corregir
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => requestRetryJobs([job])}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B]"
+                                >
+                                  <I8Refresh className="h-4 w-4" />
+                                  Reenviar
+                                </button>
+                              </div>
+                            </div>
+
+                            {isFixing && (
+                              <div className="pt-3 border-t border-[#E2E8F0] flex flex-wrap items-center gap-2">
+                                <input
+                                  type="email"
+                                  value={fixingEmailValue}
+                                  onChange={(e) =>
+                                    setFixingEmailValue(e.target.value)
+                                  }
+                                  placeholder="nuevo.correo@empresa.com"
+                                  className="flex-1 min-w-[220px] h-9 px-3 text-[13px] font-mono bg-white border border-[#CBD5E1] rounded-lg text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleSaveFixedEmailAndRetry(job)
+                                  }
+                                  className="h-9 px-3.5 text-[12px] font-medium text-white bg-[#0F172A] rounded-lg hover:bg-[#1E293B] whitespace-nowrap"
+                                >
+                                  Guardar y reenviar (1.5 s)
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'in_transit' && (
+              <div className="space-y-4">
+                {notArrivedJobs.length === 0 ? (
+                  <div className="bg-white border border-[#CBD5E1] rounded-xl p-12 text-center">
+                    <I8FileCheck className="h-9 w-9 mx-auto" />
+                    <h3 className="mt-3 text-[15px] font-semibold text-[#0F172A]">
+                      No hay correos pendientes ni en tránsito
+                    </h3>
+                    <p className="mt-1 text-[13px] text-[#64748B]">
+                      Todos los envíos despachados ya recibieron confirmación definitiva o fueron auditados.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="bg-white border border-[#CBD5E1] rounded-xl overflow-hidden">
+                    <div className="px-5 py-3.5 bg-white border-b border-[#CBD5E1] text-[13px] text-[#D97706] flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        <strong className="font-semibold tabular-nums">
+                          {inTransitOnlyCount} en tránsito sin acuse
+                        </strong>{' '}
+                        ·{' '}
+                        <span className="tabular-nums text-[#64748B]">
+                          {notArrivedJobs.length - inTransitOnlyCount} aún en cola de 1.5 s
+                        </span>
+                      </span>
+                    </div>
+
+                    <div className="divide-y divide-[#E2E8F0] bg-white">
+                      {notArrivedJobs.map((job) => (
+                        <div
+                          key={job.id}
+                          className="px-5 py-4 flex flex-wrap items-center justify-between gap-4 bg-white"
+                        >
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2 text-[13px]">
+                              <span className="font-semibold text-[#0F172A]">
+                                {job.recipientName}
+                              </span>
+                              <span className="font-mono text-[12px] text-[#334155]">
+                                {job.recipientEmail}
+                              </span>
+                            </div>
+                            <div className="text-[12px] text-[#64748B] flex flex-wrap items-center gap-2">
+                              <span
+                                className={
+                                  job.status === 'en_transito'
+                                    ? 'text-[#D97706] font-medium'
+                                    : 'text-[#0F172A] font-medium'
+                                }
+                              >
+                                {job.status === 'en_transito'
+                                  ? 'Despachado — esperando confirmación del servidor destino'
+                                  : job.status === 'enviando'
+                                    ? 'En proceso dentro de la ventana de 1.5 segundos'
+                                    : 'Pendiente en cola secuencial'}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">
+                                Plantilla {job.templateId}
+                              </span>
+                            </div>
+                          </div>
+
+                          {job.status === 'en_transito' && (
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleConfirmTransit(job, 'entregado')
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-1.5 text-[12px] font-medium text-[#16A34A] bg-white border border-[#86EFAC] rounded-lg hover:border-[#16A34A]"
+                              >
+                                <I8UserCheck className="h-4 w-4" />
+                                Confirmar llegada
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleConfirmTransit(job, 'error')
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-1.5 text-[12px] font-medium text-[#DC2626] bg-white border border-[#FCA5A5] rounded-lg hover:border-[#DC2626]"
+                              >
+                                Marcar no entregado
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => requestRetryJobs([job])}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 text-[12px] font-medium text-white bg-[#0F172A] rounded-lg hover:bg-[#1E293B]"
+                              >
+                                <I8Refresh className="h-4 w-4" />
+                                Reenviar
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'audit' && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="relative flex-1 min-w-[220px] max-w-sm">
+                    <I8Search className="h-4 w-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={auditSearch}
+                      onChange={(e) => setAuditSearch(e.target.value)}
+                      placeholder="Buscar por ID auditoría, correo o ID plantilla..."
+                      className="w-full h-9 pl-9 pr-3 text-[13px] bg-white border border-[#CBD5E1] rounded-lg text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
+                    />
+                  </div>
+
+                  <div className="inline-flex items-center gap-1 p-1 bg-white border border-[#CBD5E1] rounded-lg">
+                    {(
+                      [
+                        ['all', 'Todos'],
+                        ['exito', 'Éxito'],
+                        ['error', 'Error'],
+                        ['en_transito', 'En tránsito'],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => setAuditStatusFilter(val)}
+                        className={`px-2.5 py-1 text-[12px] font-medium rounded-md transition-colors bg-white ${
+                          auditStatusFilter === val
+                            ? 'text-[#0F172A] font-semibold border border-[#0F172A]'
+                            : 'text-[#64748B] hover:text-[#0F172A] border border-transparent'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {filteredAuditLogs.length === 0 ? (
+                  <div className="bg-white border border-[#CBD5E1] rounded-xl p-12 text-center">
+                    <I8AuditShield className="h-9 w-9 mx-auto" />
+                    <h3 className="mt-3 text-[15px] font-semibold text-[#0F172A]">
+                      Sin registros en la auditoría interna
+                    </h3>
+                    <p className="mt-1 text-[13px] text-[#64748B]">
+                      Cada correo procesado genera automáticamente un registro auditable con fecha, destinatario, ID de plantilla y verificación técnica.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="bg-white border border-[#CBD5E1] rounded-xl overflow-x-auto">
+                    <table className="w-full text-left text-[12px] border-collapse min-w-[900px] bg-white">
+                      <thead className="bg-white border-b-2 border-[#CBD5E1] text-[#0F172A]">
+                        <tr>
+                          <th className="px-3.5 py-2.5 font-semibold border-r border-[#E2E8F0]">
+                            ID
+                          </th>
+                          <th className="px-3.5 py-2.5 font-semibold border-r border-[#E2E8F0]">
+                            Timestamp
+                          </th>
+                          <th className="px-3.5 py-2.5 font-semibold border-r border-[#E2E8F0]">
+                            Destinatario
+                          </th>
+                          <th className="px-3.5 py-2.5 font-semibold border-r border-[#E2E8F0]">
+                            ID Plantilla
+                          </th>
+                          <th className="px-3.5 py-2.5 font-semibold border-r border-[#E2E8F0]">
+                            Estado
+                          </th>
+                          <th className="px-3.5 py-2.5 font-semibold text-right border-r border-[#E2E8F0]">
+                            Retraso
+                          </th>
+                          <th className="px-3.5 py-2.5 font-semibold">
+                            Verificación interna
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E2E8F0] bg-white">
+                        {filteredAuditLogs.map((log) => (
+                          <tr key={log.id} className="bg-white">
+                            <td className="px-3.5 py-2.5 font-mono text-[#64748B] whitespace-nowrap border-r border-[#E2E8F0]">
+                              {log.id}
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono tabular-nums text-[#334155] whitespace-nowrap border-r border-[#E2E8F0]">
+                              {formatDateTime(log.timestamp)}
+                            </td>
+                            <td className="px-3.5 py-2.5 border-r border-[#E2E8F0]">
+                              <div className="font-medium text-[#0F172A]">
+                                {log.recipientName}
+                              </div>
+                              <div className="font-mono text-[11px] text-[#64748B]">
+                                {log.recipientEmail || '(Vacío)'}
+                              </div>
+                            </td>
+                            <td className="px-3.5 py-2.5 whitespace-nowrap border-r border-[#E2E8F0]">
+                              <div className="font-mono font-medium text-[#0F172A]">
+                                {log.templateId}
+                              </div>
+                              <div className="text-[11px] text-[#64748B] truncate max-w-[160px]">
+                                {log.templateName}
+                              </div>
+                            </td>
+                            <td className="px-3.5 py-2.5 whitespace-nowrap border-r border-[#E2E8F0]">
+                              <span
+                                className={`font-semibold ${
+                                  log.status === 'exito'
+                                    ? 'text-[#16A34A]'
+                                    : log.status === 'en_transito'
+                                      ? 'text-[#D97706]'
+                                      : 'text-[#DC2626]'
+                                }`}
+                              >
+                                {log.status === 'exito'
+                                  ? 'Éxito'
+                                  : log.status === 'en_transito'
+                                    ? 'En tránsito'
+                                    : 'Error'}
+                              </span>
+                              <div className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                                Intento #{log.attempt}
+                              </div>
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono tabular-nums text-right text-[#334155] whitespace-nowrap border-r border-[#E2E8F0]">
+                              {(log.delayAppliedMs / 1000).toFixed(1)} s
+                            </td>
+                            <td className="px-3.5 py-2.5">
+                              <div className="font-mono text-[11px] text-[#0F172A]">
+                                {log.checks.smtpCode}
+                              </div>
+                              <div className="mt-0.5 text-[11px] text-[#64748B]">
+                                Sintaxis:{' '}
+                                {log.checks.emailSyntaxValid ? 'OK' : 'Fallo'} ·
+                                Destino:{' '}
+                                {log.checks.domainReachable ? 'OK' : 'Fallo'} ·
+                                Vars:{' '}
+                                {log.checks.templateVariablesResolved
+                                  ? 'OK'
+                                  : 'Pendiente'}
+                              </div>
+                              {log.errorMessage && (
+                                <div className="mt-0.5 text-[11px] text-[#DC2626]">
+                                  {log.errorMessage}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Explicit User Confirmation Modal before dispatching real emails via Gmail */}
+      {pendingConfirmation && gmailAccount && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-send-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4"
+        >
+          <div className="w-full max-w-lg bg-white border border-[#94A3B8] rounded-xl overflow-hidden shadow-xl">
+            <div className="px-5 py-3.5 bg-white border-b border-[#CBD5E1] flex items-center justify-between">
+              <h3
+                id="confirm-send-modal-title"
+                className="text-[15px] font-bold text-[#0F172A]"
+              >
+                {pendingConfirmation.kind === 'campaign'
+                  ? 'Confirmar envío de correos vía Gmail'
+                  : 'Confirmar reenvío de correos vía Gmail'}
+              </h3>
+              <button
+                type="button"
+                disabled={isLaunching}
+                onClick={() => setPendingConfirmation(null)}
+                className="p-1 rounded bg-white border border-transparent hover:border-[#CBD5E1]"
+                aria-label="Cerrar confirmación"
+              >
+                <I8Close className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 bg-white space-y-3.5 text-[13px] text-[#334155]">
+              <p>
+                Estás por despachar{' '}
+                <strong className="font-bold text-[#0F172A] tabular-nums">
+                  {pendingConfirmation.recipientCount}{' '}
+                  {pendingConfirmation.recipientCount === 1
+                    ? 'correo electrónico real'
+                    : 'correos electrónicos reales'}
+                </strong>{' '}
+                usando tu cuenta conectada de Google Gmail, con cadencia fija de
+                1.5 segundos entre cada correo y auditoría interna automática.
+              </p>
+
+              <div className="p-3.5 rounded-lg border border-[#CBD5E1] bg-white space-y-1.5 text-[12px]">
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#64748B]">Cuenta remitente:</span>
+                  <span className="font-mono font-semibold text-[#0F172A]">
+                    {gmailAccount.email}
+                  </span>
+                </div>
+                {pendingConfirmation.kind === 'campaign' && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-[#64748B]">Plantilla:</span>
+                    <span className="font-medium text-[#0F172A] truncate">
+                      {pendingConfirmation.templateId} ·{' '}
+                      {pendingConfirmation.templateName}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#64748B]">Duración estimada:</span>
+                  <span className="font-mono text-[#0F172A] tabular-nums">
+                    {pendingConfirmation.estimatedSeconds >= 60
+                      ? `${Math.floor(pendingConfirmation.estimatedSeconds / 60)}m ${pendingConfirmation.estimatedSeconds % 60}s`
+                      : `${pendingConfirmation.estimatedSeconds} s`}
+                  </span>
+                </div>
+              </div>
+
+              <div className="border border-[#E2E8F0] rounded-lg divide-y divide-[#E2E8F0] bg-white">
+                {pendingConfirmation.previewRecipients.map((r, i) => (
+                  <div
+                    key={`${r.email}-${i}`}
+                    className="px-3 py-2 flex items-center justify-between gap-2 text-[12px] bg-white"
+                  >
+                    <span className="font-medium text-[#0F172A] truncate">
+                      {r.name}
+                    </span>
+                    <span className="font-mono text-[#64748B] truncate">
+                      {r.email}
+                    </span>
+                  </div>
+                ))}
+                {pendingConfirmation.recipientCount >
+                  pendingConfirmation.previewRecipients.length && (
+                  <div className="px-3 py-1.5 text-[11px] text-[#64748B] bg-white">
+                    +{' '}
+                    {pendingConfirmation.recipientCount -
+                      pendingConfirmation.previewRecipients.length}{' '}
+                    destinatarios adicionales
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-white border-t border-[#CBD5E1] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isLaunching}
+                onClick={() => setPendingConfirmation(null)}
+                className="px-3.5 py-2 text-[13px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={isLaunching}
+                onClick={() => void handleConfirmPendingAction()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-semibold text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] disabled:opacity-50"
+              >
+                <I8SendPlane className="h-4 w-4" />
+                {isLaunching ? 'Iniciando...' : 'Confirmar y enviar'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Blocking Error Modal: Missing required template fields across 1 or more recipients */}
+      {validationErrorModal && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="missing-fields-error-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4"
+        >
+          <div className="w-full max-w-2xl max-h-[85vh] flex flex-col bg-white border-2 border-[#DC2626] rounded-xl overflow-hidden shadow-xl">
+            <div className="px-5 py-3.5 bg-white border-b border-[#CBD5E1] flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <I8ErrorCircle className="h-5 w-5 shrink-0" />
+                <h3
+                  id="missing-fields-error-title"
+                  className="text-[15px] font-bold text-[#DC2626] truncate"
+                >
+                  Error de envío — Faltan campos por llenar
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setValidationErrorModal(null)}
+                className="p-1 rounded bg-white border border-transparent hover:border-[#CBD5E1]"
+                aria-label="Cerrar error de envío"
+              >
+                <I8Close className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 bg-white space-y-4 overflow-y-auto flex-1">
+              <div className="p-3.5 rounded-lg border border-[#FCA5A5] bg-white text-[13px] text-[#0F172A] leading-relaxed">
+                <strong className="font-bold text-[#DC2626]">
+                  No se envió ningún correo.
+                </strong>{' '}
+                La plantilla seleccionada requiere campos que están vacíos en{' '}
+                <strong className="font-semibold tabular-nums">
+                  {validationErrorModal.issues.length}{' '}
+                  {validationErrorModal.issues.length === 1
+                    ? 'registro'
+                    : 'registros'}
+                </strong>{' '}
+                ({validationErrorModal.totalMissingCells}{' '}
+                {validationErrorModal.totalMissingCells === 1
+                  ? 'celda sin llenar'
+                  : 'celdas sin llenar'}
+                ). Completa todos los espacios indicados abajo antes de volver a
+                enviar.
+              </div>
+
+              <div className="border border-[#CBD5E1] rounded-lg overflow-hidden bg-white">
+                <table className="w-full text-left text-[12px] border-collapse bg-white">
+                  <thead className="bg-white border-b-2 border-[#CBD5E1] text-[#0F172A]">
+                    <tr>
+                      <th className="px-3.5 py-2.5 font-semibold border-r border-[#E2E8F0] w-16">
+                        Fila
+                      </th>
+                      <th className="px-3.5 py-2.5 font-semibold border-r border-[#E2E8F0]">
+                        Usuario y carpeta
+                      </th>
+                      <th className="px-3.5 py-2.5 font-semibold">
+                        Lugares donde falta llenar
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E8F0] bg-white">
+                    {validationErrorModal.issues.map((issue) => (
+                      <tr key={issue.userId} className="bg-white align-top">
+                        <td className="px-3.5 py-2.5 font-mono font-semibold text-[#0F172A] tabular-nums border-r border-[#E2E8F0] whitespace-nowrap">
+                          #{issue.rowNumber}
+                        </td>
+                        <td className="px-3.5 py-2.5 border-r border-[#E2E8F0]">
+                          <div className="font-semibold text-[#0F172A]">
+                            {issue.fullName}
+                          </div>
+                          <div className="font-mono text-[11px] text-[#64748B]">
+                            {issue.email || '(Sin correo)'}
+                          </div>
+                          <div className="text-[11px] text-[#475569] mt-0.5">
+                            Carpeta: {issue.folderNames.join(', ')}
+                          </div>
+                        </td>
+                        <td className="px-3.5 py-2.5">
+                          <div className="flex flex-wrap gap-1.5">
+                            {issue.missingFields.map((mf, idx) => (
+                              <span
+                                key={`${issue.userId}-${mf.token}-${idx}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#DC2626] bg-white text-[#DC2626] text-[11px] font-medium"
+                              >
+                                {mf.columnLetter && (
+                                  <span className="font-mono font-bold">
+                                    Col. {mf.columnLetter}
+                                  </span>
+                                )}
+                                <span>{mf.label}</span>
+                                <span className="font-mono text-[10px] opacity-80">
+                                  ({mf.token})
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-white border-t border-[#CBD5E1] flex flex-wrap items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setValidationErrorModal(null)}
+                className="px-3.5 py-2 text-[13px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A]"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const missingMap: Record<string, string[]> = {};
+                  for (const issue of validationErrorModal.issues) {
+                    const keys = issue.missingFields
+                      .map((m) => m.fieldKey)
+                      .filter((k): k is NonNullable<typeof k> => Boolean(k));
+                    if (keys.length > 0) {
+                      missingMap[issue.userId] = keys;
+                    }
+                  }
+                  setValidationErrorModal(null);
+                  onFixMissingFields(missingMap);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-semibold text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B]"
+              >
+                <I8Edit className="h-4 w-4" />
+                Ir a llenar celdas faltantes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

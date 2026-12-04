@@ -1,0 +1,6 @@
+{
+  "name": "Despacho — Gestión de Bases y Envíos",
+  "description": "Panel integral para registro de usuarios tipo Excel, organización en carpetas virtuales, creación de plantillas de correo y motor de envío secuencial con auditoría interna.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
