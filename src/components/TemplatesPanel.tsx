@@ -13,15 +13,12 @@ import {
   I8Code,
   I8Columns,
   I8Copy,
-  I8CtaButton,
   I8Edit,
   I8Eye,
   I8Highlighter,
   I8Italic,
-  I8Link,
   I8List,
   I8ListOrdered,
-  I8Minus,
   I8Palette,
   I8PanelClose,
   I8PanelOpen,
@@ -29,7 +26,6 @@ import {
   I8Redo,
   I8Save,
   I8Strike,
-  I8TemplateDoc,
   I8Trash,
   I8Type,
   I8Underline,
@@ -37,14 +33,22 @@ import {
 } from './Icons8';
 import {
   AlertOctagon,
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
   Archive,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
+  CopyPlus,
+  CornerDownLeft,
   FolderInput,
   Forward,
+  ImagePlus,
   Lock,
   Mail,
   Monitor,
@@ -52,28 +56,59 @@ import {
   Printer,
   Reply,
   Search,
+  Shapes,
   Smartphone,
   Star,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type { ClientUser, EmailTemplate, GmailAccountInfo } from '../types';
 import { api } from '../utils/api';
 import {
+  buildImageHtml,
+  compressImageFileToDataUrl,
+  TEMPLATE_BODY_MAX_CHARS,
+  type ImageAlignment,
+  type ImageRadius,
+} from '../utils/emailObjects';
+import {
   resolveTemplateText,
   TEMPLATE_VARIABLES,
 } from '../utils/templateVariables';
+import {
+  ImageInsertPopover,
+  ObjectsInsertPopover,
+} from './TemplateInsertMenus';
 
 type TemplateViewMode = 'editor' | 'code' | 'preview';
 type OpenDropdown =
   | 'typography'
   | 'colors'
   | 'alignment'
+  | 'image'
+  | 'objects'
   | 'insert'
   | 'variables'
   | 'snippets'
   | 'link'
   | 'cta'
   | null;
+
+const OBJECT_TYPE_LABELS: Record<string, string> = {
+  image: 'Imagen',
+  table: 'Tabla',
+  callout: 'Caja destacada',
+  banner: 'Banner',
+  columns: 'Columnas',
+  'media-card': 'Imagen + Texto',
+  video: 'Tarjeta de video',
+  checklist: 'Checklist',
+  quote: 'Cita',
+  signature: 'Firma',
+  social: 'Redes sociales',
+  divider: 'Línea divisora',
+  spacer: 'Espaciador',
+};
 
 const FONT_FAMILIES = [
   { label: 'Sans (Arial)', value: 'Arial, Helvetica, sans-serif' },
@@ -214,7 +249,8 @@ function sanitizeEmailHtml(html: string): string {
     )
     .replace(/<(script|iframe|object|embed|form|meta|link|base)[^>]*\/?>/gi, '')
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"');
+    .replace(/(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"')
+    .replace(/src\s*=\s*(["'])\s*data:(?!image\/(?:png|jpeg|jpg|gif|webp);base64,)[^"']*\1/gi, 'src=""');
 }
 
 function isSafeUrl(url: string): boolean {
@@ -325,8 +361,18 @@ export function TemplatesPanel({
   const [ctaUrl, setCtaUrl] = useState('https://');
   const [ctaBg, setCtaBg] = useState('#1D4ED8');
 
+  // Interactive visual media & object selection states
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
+  const [selectedImgEl, setSelectedImgEl] = useState<HTMLImageElement | null>(
+    null,
+  );
+  const [selectedObjEl, setSelectedObjEl] = useState<HTMLElement | null>(null);
+  const [selectedImgWidth, setSelectedImgWidth] = useState<string>('100%');
+  const [selectedImgRadius, setSelectedImgRadius] = useState<string>('8px');
+
   const codeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const visualEditorRef = useRef<HTMLDivElement | null>(null);
+  const replaceImgInputRef = useRef<HTMLInputElement | null>(null);
   const savedRangeRef = useRef<Range | null>(null);
   const toolbarWrapRef = useRef<HTMLDivElement | null>(null);
   const lastSyncedTemplateIdRef = useRef<string | null>(null);
@@ -377,9 +423,9 @@ export function TemplatesPanel({
       if (lastSyncedTemplateIdRef.current !== found.id) {
         lastSyncedTemplateIdRef.current = found.id;
         setOpenDropdown(null);
-        setName(found.name);
-        setSubject(found.subject);
-        setBody(found.body);
+        setName(found.name ?? '');
+        setSubject(found.subject ?? '');
+        setBody(found.body ?? '');
         if (visualEditorRef.current) {
           visualEditorRef.current.innerHTML = sanitizeEmailHtml(
             plainTextToHtml(found.body),
@@ -558,10 +604,249 @@ export function TemplatesPanel({
   };
 
   const insertHtmlAtVisualCaret = (htmlFragment: string) => {
+    const currentLen = visualEditorRef.current?.innerHTML.length ?? body.length;
+    if (currentLen + htmlFragment.length > TEMPLATE_BODY_MAX_CHARS) {
+      onNotify(
+        'La plantilla alcanzó el tamaño máximo permitido (750 KB). Usa enlaces URL para imágenes muy grandes o elimina alguna imagen.',
+        'error',
+      );
+      return;
+    }
     restoreSelection();
     document.execCommand('insertHTML', false, htmlFragment);
     syncVisualToState();
     saveSelection();
+  };
+
+  const insertRichHtml = (htmlFragment: string) => {
+    if (viewMode === 'code') {
+      if (body.length + htmlFragment.length > TEMPLATE_BODY_MAX_CHARS) {
+        onNotify(
+          'La plantilla alcanzó el tamaño máximo permitido (750 KB).',
+          'error',
+        );
+        return;
+      }
+      insertIntoCodeTextarea(htmlFragment);
+      return;
+    }
+    insertHtmlAtVisualCaret(htmlFragment);
+  };
+
+  const insertImageFilesIntoEditor = async (files: File[]) => {
+    const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+    if (imageFiles.length === 0) return;
+
+    let insertedCount = 0;
+    for (const file of imageFiles) {
+      try {
+        const result = await compressImageFileToDataUrl(file);
+        const currentLen =
+          visualEditorRef.current?.innerHTML.length ?? body.length;
+        if (currentLen + result.dataUrl.length + 300 > TEMPLATE_BODY_MAX_CHARS) {
+          onNotify(
+            'Límite de tamaño alcanzado (750 KB). Reduce o usa enlaces URL para agregar más imágenes.',
+            'error',
+          );
+          break;
+        }
+        const imgHtml = buildImageHtml({
+          src: result.dataUrl,
+          alt: file.name.replace(/\.[^.]+$/, ''),
+          width: '100%',
+          align: 'center',
+          borderRadius: '8px',
+        });
+        insertHtmlAtVisualCaret(imgHtml);
+        insertedCount += 1;
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? err.message : 'No se pudo insertar la imagen.',
+          'error',
+        );
+      }
+    }
+
+    if (insertedCount > 0) {
+      onNotify(
+        insertedCount === 1
+          ? 'Imagen insertada y optimizada para correo.'
+          : `${insertedCount} imágenes insertadas y optimizadas para correo.`,
+        'success',
+      );
+    }
+  };
+
+  const handleVisualEditorClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    const editorEl = visualEditorRef.current;
+    if (!target || !editorEl) return;
+
+    const clickedImg = target.closest('img');
+    const clickedObj = target.closest('[data-email-object]') as HTMLElement | null;
+
+    if (clickedImg && editorEl.contains(clickedImg)) {
+      setSelectedImgEl(clickedImg);
+      setSelectedImgWidth(clickedImg.style.width || '100%');
+      setSelectedImgRadius(clickedImg.style.borderRadius || '8px');
+      setSelectedObjEl(
+        clickedObj && editorEl.contains(clickedObj) ? clickedObj : null,
+      );
+      return;
+    }
+
+    setSelectedImgEl(null);
+    if (clickedObj && editorEl.contains(clickedObj)) {
+      setSelectedObjEl(clickedObj);
+    } else {
+      setSelectedObjEl(null);
+    }
+  };
+
+  const handleVisualEditorPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      saveSelection();
+      void insertImageFilesIntoEditor(imageFiles);
+    }
+  };
+
+  const handleVisualEditorDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    setIsDraggingImage(false);
+    const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
+      f.type.startsWith('image/'),
+    );
+    if (files.length === 0) return;
+    e.preventDefault();
+    void insertImageFilesIntoEditor(files);
+  };
+
+  const updateSelectedImageWidth = (width: string) => {
+    if (!selectedImgEl || !visualEditorRef.current?.contains(selectedImgEl)) {
+      setSelectedImgEl(null);
+      return;
+    }
+    selectedImgEl.style.width = width;
+    selectedImgEl.style.maxWidth = '100%';
+    selectedImgEl.style.height = 'auto';
+    setSelectedImgWidth(width);
+    syncVisualToState();
+  };
+
+  const updateSelectedImageAlign = (align: ImageAlignment) => {
+    if (!selectedImgEl || !visualEditorRef.current?.contains(selectedImgEl)) {
+      setSelectedImgEl(null);
+      return;
+    }
+    selectedImgEl.style.display = 'block';
+    selectedImgEl.style.margin =
+      align === 'center'
+        ? '0 auto'
+        : align === 'right'
+          ? '0 0 0 auto'
+          : '0 auto 0 0';
+    if (selectedObjEl && selectedObjEl.dataset.emailObject === 'image') {
+      selectedObjEl.style.textAlign = align;
+    }
+    syncVisualToState();
+  };
+
+  const updateSelectedImageRadius = (radius: ImageRadius) => {
+    if (!selectedImgEl || !visualEditorRef.current?.contains(selectedImgEl)) {
+      setSelectedImgEl(null);
+      return;
+    }
+    selectedImgEl.style.borderRadius = radius;
+    setSelectedImgRadius(radius);
+    syncVisualToState();
+  };
+
+  const handleReplaceSelectedImageFile = async (file: File | null | undefined) => {
+    if (!file || !selectedImgEl || !visualEditorRef.current?.contains(selectedImgEl)) {
+      return;
+    }
+    try {
+      const result = await compressImageFileToDataUrl(file);
+      selectedImgEl.src = result.dataUrl;
+      syncVisualToState();
+      onNotify('Imagen reemplazada correctamente.', 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'No se pudo reemplazar la imagen.',
+        'error',
+      );
+    }
+  };
+
+  const getActiveBlockNode = (): HTMLElement | null => {
+    const editorEl = visualEditorRef.current;
+    if (!editorEl) return null;
+    if (selectedObjEl && editorEl.contains(selectedObjEl)) return selectedObjEl;
+    if (selectedImgEl && editorEl.contains(selectedImgEl)) return selectedImgEl;
+    return null;
+  };
+
+  const handleMoveSelectedObject = (direction: 'up' | 'down') => {
+    const node = getActiveBlockNode();
+    if (!node || !node.parentNode) return;
+    if (direction === 'up') {
+      const prev = node.previousElementSibling;
+      if (prev) {
+        node.parentNode.insertBefore(node, prev);
+        syncVisualToState();
+      }
+    } else {
+      const next = node.nextElementSibling;
+      if (next) {
+        node.parentNode.insertBefore(next, node);
+        syncVisualToState();
+      }
+    }
+  };
+
+  const handleDuplicateSelectedObject = () => {
+    const node = getActiveBlockNode();
+    if (!node || !node.parentNode) return;
+    const clone = node.cloneNode(true) as HTMLElement;
+    node.parentNode.insertBefore(clone, node.nextSibling);
+    syncVisualToState();
+  };
+
+  const handleInsertParagraphAfterObject = () => {
+    const node = getActiveBlockNode();
+    if (!node || !node.parentNode) return;
+    const p = document.createElement('p');
+    p.style.margin = '0 0 12px';
+    p.innerHTML = '<br/>';
+    node.parentNode.insertBefore(p, node.nextSibling);
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.setStart(p, 0);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    setSelectedImgEl(null);
+    setSelectedObjEl(null);
+    syncVisualToState();
+  };
+
+  const handleDeleteSelectedObject = () => {
+    const node = getActiveBlockNode();
+    if (!node) return;
+    node.remove();
+    setSelectedImgEl(null);
+    setSelectedObjEl(null);
+    syncVisualToState();
   };
 
   const handleInsertLink = () => {
@@ -571,7 +856,7 @@ export function TemplatesPanel({
       return;
     }
     const label = escapeHtmlText(linkText.trim() || url);
-    insertHtmlAtVisualCaret(
+    insertRichHtml(
       `<a href="${escapeHtmlText(url)}" style="color:#1D4ED8;text-decoration:underline;">${label}</a>`,
     );
     setLinkText('');
@@ -586,8 +871,8 @@ export function TemplatesPanel({
       return;
     }
     const label = escapeHtmlText(ctaText.trim() || 'Abrir enlace');
-    insertHtmlAtVisualCaret(
-      `<p style="margin:16px 0;"><a href="${escapeHtmlText(url)}" style="display:inline-block;padding:11px 22px;background:${ctaBg};color:#FFFFFF;text-decoration:none;font-weight:600;border-radius:6px;font-size:14px;">${label}</a></p>`,
+    insertRichHtml(
+      `<div data-email-object="cta" style="margin:16px 0;"><a href="${escapeHtmlText(url)}" style="display:inline-block;padding:11px 22px;background:${ctaBg};color:#FFFFFF;text-decoration:none;font-weight:600;border-radius:6px;font-size:14px;">${label}</a></div><p style="margin:0 0 12px;"><br/></p>`,
     );
     setOpenDropdown(null);
   };
@@ -622,6 +907,8 @@ export function TemplatesPanel({
     if (viewMode === 'editor' && visualEditorRef.current) {
       setBody(visualEditorRef.current.innerHTML);
     }
+    setSelectedImgEl(null);
+    setSelectedObjEl(null);
     setOpenDropdown(null);
     setViewMode(nextMode);
   };
@@ -1350,64 +1637,65 @@ export function TemplatesPanel({
                           )}
                         </div>
 
-                        {/* Dropdown 4: Insertar elementos (Enlace, Botón, Separador) */}
+                        {/* Dropdown 4: Imagen (Subir, arrastrar o URL) */}
                         <div className="relative">
                           <button
                             type="button"
                             onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => toggleDropdown('insert')}
-                            className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-[12px] font-medium rounded-md border transition-colors whitespace-nowrap bg-white ${
-                              openDropdown === 'insert' ||
-                              openDropdown === 'link' ||
-                              openDropdown === 'cta'
-                                ? 'border-[#0F172A] text-[#0F172A]'
-                                : 'border-[#CBD5E1] text-[#0F172A] hover:border-[#0F172A]'
+                            onClick={() => toggleDropdown('image')}
+                            className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-[12px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                              openDropdown === 'image'
+                                ? 'bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8]'
+                                : 'bg-white border-[#CBD5E1] text-[#0F172A] hover:border-[#2563EB]'
                             }`}
                           >
-                            <I8Plus className="h-4 w-4" />
-                            <span>Insertar</span>
+                            <ImagePlus className="h-4 w-4 text-[#2563EB]" />
+                            <span>Imagen</span>
                             <I8ChevronDown className="h-3 w-3" />
                           </button>
 
-                          {openDropdown === 'insert' && (
-                            <div className="absolute left-0 top-full mt-1.5 z-30 w-48 bg-white border border-[#94A3B8] rounded-lg shadow-xl p-1.5 space-y-0.5">
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => setOpenDropdown('link')}
-                                className="w-full flex items-center gap-2 px-2.5 py-1.5 text-[12px] text-[#0F172A] bg-white border border-transparent hover:border-[#CBD5E1] rounded-md"
-                              >
-                                <I8Link className="h-4 w-4 shrink-0" />
-                                Enlace web
-                              </button>
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => setOpenDropdown('cta')}
-                                className="w-full flex items-center gap-2 px-2.5 py-1.5 text-[12px] text-[#0F172A] bg-white border border-transparent hover:border-[#CBD5E1] rounded-md"
-                              >
-                                <I8CtaButton className="h-4 w-4 shrink-0" />
-                                Botón CTA
-                              </button>
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => {
-                                  insertHtmlAtVisualCaret(
-                                    '<hr style="border:none;border-top:1px solid #CBD5E1;margin:16px 0;" />',
-                                  );
-                                  setOpenDropdown(null);
-                                }}
-                                className="w-full flex items-center gap-2 px-2.5 py-1.5 text-[12px] text-[#0F172A] bg-white border border-transparent hover:border-[#CBD5E1] rounded-md"
-                              >
-                                <I8Minus className="h-4 w-4 shrink-0" />
-                                Línea divisora
-                              </button>
-                            </div>
+                          {openDropdown === 'image' && (
+                            <ImageInsertPopover
+                              onInsertHtml={(html) => insertRichHtml(html)}
+                              onClose={() => setOpenDropdown(null)}
+                              onNotify={onNotify}
+                            />
+                          )}
+                        </div>
+
+                        {/* Dropdown 5: Objetos y bloques enriquecidos */}
+                        <div className="relative">
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => toggleDropdown('objects')}
+                            className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-[12px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                              openDropdown === 'objects' ||
+                              openDropdown === 'link' ||
+                              openDropdown === 'cta'
+                                ? 'bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8]'
+                                : 'bg-white border-[#CBD5E1] text-[#0F172A] hover:border-[#2563EB]'
+                            }`}
+                          >
+                            <Shapes className="h-4 w-4 text-[#2563EB]" />
+                            <span>Objetos</span>
+                            <I8ChevronDown className="h-3 w-3" />
+                          </button>
+
+                          {openDropdown === 'objects' && (
+                            <ObjectsInsertPopover
+                              senderName={senderAccount?.displayName ?? undefined}
+                              senderEmail={senderAccount?.email ?? undefined}
+                              onInsertHtml={(html) => insertRichHtml(html)}
+                              onOpenLinkForm={() => setOpenDropdown('link')}
+                              onOpenCtaForm={() => setOpenDropdown('cta')}
+                              onClose={() => setOpenDropdown(null)}
+                              onNotify={onNotify}
+                            />
                           )}
 
                           {openDropdown === 'link' && (
-                            <div className="absolute left-0 top-full mt-1.5 z-30 w-72 bg-white border border-[#94A3B8] rounded-lg shadow-xl p-3 space-y-2.5">
+                            <div className="absolute left-0 top-full mt-1.5 z-40 w-72 bg-white border border-[#94A3B8] rounded-lg shadow-xl p-3 space-y-2.5">
                               <div className="flex items-center justify-between text-[12px] font-semibold text-[#0F172A]">
                                 <span>Insertar enlace</span>
                                 <button
@@ -1443,7 +1731,7 @@ export function TemplatesPanel({
                           )}
 
                           {openDropdown === 'cta' && (
-                            <div className="absolute left-0 top-full mt-1.5 z-30 w-72 bg-white border border-[#94A3B8] rounded-lg shadow-xl p-3 space-y-2.5">
+                            <div className="absolute left-0 top-full mt-1.5 z-40 w-72 bg-white border border-[#94A3B8] rounded-lg shadow-xl p-3 space-y-2.5">
                               <div className="flex items-center justify-between text-[12px] font-semibold text-[#0F172A]">
                                 <span>Insertar botón CTA</span>
                                 <button
@@ -1560,12 +1848,214 @@ export function TemplatesPanel({
                         </div>
                       </div>
 
-                      {/* ContentEditable Visual Canvas on pure white */}
-                      <div className="p-4 bg-white">
+                      {/* Contextual Inspector Bar when an Image or Object is clicked inside the Visual Canvas */}
+                      {(selectedImgEl || selectedObjEl) && (
+                        <div className="px-4 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] px-2 py-0.5 rounded">
+                              {selectedImgEl
+                                ? 'Imagen seleccionada'
+                                : OBJECT_TYPE_LABELS[
+                                    selectedObjEl?.dataset.emailObject ?? ''
+                                  ] ?? 'Objeto seleccionado'}
+                            </span>
+
+                            {selectedImgEl && (
+                              <>
+                                <input
+                                  ref={replaceImgInputRef}
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp,image/gif"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    void handleReplaceSelectedImageFile(
+                                      e.target.files?.[0],
+                                    );
+                                    e.target.value = '';
+                                  }}
+                                />
+
+                                {/* Quick widths */}
+                                <div className="inline-flex items-center rounded border border-[#CBD5E1] bg-white overflow-hidden">
+                                  {(['25%', '50%', '75%', '100%'] as const).map(
+                                    (w) => (
+                                      <button
+                                        key={w}
+                                        type="button"
+                                        onClick={() => updateSelectedImageWidth(w)}
+                                        className={`h-6.5 px-2 font-medium border-r last:border-r-0 border-[#E2E8F0] transition-colors ${
+                                          selectedImgWidth === w
+                                            ? 'bg-[#2563EB] text-white'
+                                            : 'text-[#334155] hover:bg-[#F1F5F9]'
+                                        }`}
+                                      >
+                                        {w}
+                                      </button>
+                                    ),
+                                  )}
+                                </div>
+
+                                {/* Alignment */}
+                                <div className="inline-flex items-center rounded border border-[#CBD5E1] bg-white overflow-hidden">
+                                  <button
+                                    type="button"
+                                    title="Alinear izquierda"
+                                    onClick={() =>
+                                      updateSelectedImageAlign('left')
+                                    }
+                                    className="h-6.5 w-6.5 inline-flex items-center justify-center border-r border-[#E2E8F0] text-[#334155] hover:bg-[#F1F5F9]"
+                                  >
+                                    <AlignLeft className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Centrar imagen"
+                                    onClick={() =>
+                                      updateSelectedImageAlign('center')
+                                    }
+                                    className="h-6.5 w-6.5 inline-flex items-center justify-center border-r border-[#E2E8F0] text-[#334155] hover:bg-[#F1F5F9]"
+                                  >
+                                    <AlignCenter className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Alinear derecha"
+                                    onClick={() =>
+                                      updateSelectedImageAlign('right')
+                                    }
+                                    className="h-6.5 w-6.5 inline-flex items-center justify-center text-[#334155] hover:bg-[#F1F5F9]"
+                                  >
+                                    <AlignRight className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+
+                                {/* Radius */}
+                                <div className="inline-flex items-center rounded border border-[#CBD5E1] bg-white overflow-hidden">
+                                  {(
+                                    [
+                                      { label: 'Recta', value: '0px' },
+                                      { label: 'Suave', value: '8px' },
+                                      { label: 'Redonda', value: '16px' },
+                                      { label: 'Circular', value: '9999px' },
+                                    ] as const
+                                  ).map((r) => (
+                                    <button
+                                      key={r.value}
+                                      type="button"
+                                      onClick={() =>
+                                        updateSelectedImageRadius(r.value)
+                                      }
+                                      className={`h-6.5 px-2 font-medium border-r last:border-r-0 border-[#E2E8F0] transition-colors ${
+                                        selectedImgRadius === r.value
+                                          ? 'bg-[#2563EB] text-white'
+                                          : 'text-[#334155] hover:bg-[#F1F5F9]'
+                                      }`}
+                                    >
+                                      {r.label}
+                                    </button>
+                                  ))}
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    replaceImgInputRef.current?.click()
+                                  }
+                                  className="inline-flex items-center gap-1 h-6.5 px-2 rounded border border-[#CBD5E1] bg-white hover:border-[#2563EB] text-[#0F172A] font-medium"
+                                >
+                                  <Upload className="h-3 w-3 text-[#2563EB]" />
+                                  Cambiar
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              title="Mover objeto arriba"
+                              onClick={() => handleMoveSelectedObject('up')}
+                              className="h-6.5 px-2 inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white hover:border-[#0F172A] text-[#334155]"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Mover objeto abajo"
+                              onClick={() => handleMoveSelectedObject('down')}
+                              className="h-6.5 px-2 inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white hover:border-[#0F172A] text-[#334155]"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Agregar párrafo debajo"
+                              onClick={handleInsertParagraphAfterObject}
+                              className="h-6.5 px-2 inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white hover:border-[#0F172A] text-[#334155] font-medium"
+                            >
+                              <CornerDownLeft className="h-3 w-3" />
+                              Párrafo
+                            </button>
+                            <button
+                              type="button"
+                              title="Duplicar elemento"
+                              onClick={handleDuplicateSelectedObject}
+                              className="h-6.5 px-2 inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white hover:border-[#0F172A] text-[#334155] font-medium"
+                            >
+                              <CopyPlus className="h-3 w-3" />
+                              Duplicar
+                            </button>
+                            <button
+                              type="button"
+                              title="Eliminar elemento"
+                              onClick={handleDeleteSelectedObject}
+                              className="h-6.5 px-2 inline-flex items-center gap-1 rounded border border-[#FECACA] bg-white hover:bg-[#FEF2F2] text-[#DC2626] font-medium"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Eliminar
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* ContentEditable Visual Canvas on pure white (supports drag-drop & clipboard image paste) */}
+                      <div
+                        className="p-4 bg-white relative"
+                        onDragOver={(e) => {
+                          if (
+                            Array.from(e.dataTransfer?.types ?? []).includes(
+                              'Files',
+                            )
+                          ) {
+                            e.preventDefault();
+                            if (!isDraggingImage) setIsDraggingImage(true);
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                            setIsDraggingImage(false);
+                          }
+                        }}
+                        onDrop={handleVisualEditorDrop}
+                      >
+                        {isDraggingImage && (
+                          <div className="pointer-events-none absolute inset-4 z-20 rounded-lg border-2 border-dashed border-[#2563EB] bg-[#EFF6FF]/90 flex flex-col items-center justify-center gap-2 text-[#1D4ED8]">
+                            <ImagePlus className="h-8 w-8" />
+                            <span className="text-[14px] font-semibold">
+                              Suelta tu imagen aquí para insertarla en el correo
+                            </span>
+                            <span className="text-[12px] text-[#3B82F6]">
+                              Se optimizará automáticamente para Gmail
+                            </span>
+                          </div>
+                        )}
+
                         <div
                           ref={visualEditorRef}
                           contentEditable
                           suppressContentEditableWarning
+                          onClick={handleVisualEditorClick}
+                          onPaste={handleVisualEditorPaste}
                           onInput={() => {
                             syncVisualToState();
                             saveSelection();
@@ -1576,7 +2066,7 @@ export function TemplatesPanel({
                           role="textbox"
                           aria-multiline="true"
                           aria-label="Contenido visual del correo"
-                          className="min-h-[380px] max-h-[60vh] overflow-y-auto p-6 text-[14px] leading-relaxed text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg focus:outline-none focus:border-[#0F172A] [&_ul]:list-disc [&_ul]:pl-6 [&_ol]:list-decimal [&_ol]:pl-6 [&_a]:text-[#1D4ED8] [&_a]:underline"
+                          className="min-h-[380px] max-h-[60vh] overflow-y-auto p-6 text-[14px] leading-relaxed text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg focus:outline-none focus:border-[#0F172A] [&_ul]:list-disc [&_ul]:pl-6 [&_ol]:list-decimal [&_ol]:pl-6 [&_a]:text-[#1D4ED8] [&_a]:underline [&_img]:max-w-full [&_img]:cursor-pointer [&_img:hover]:outline [&_img:hover]:outline-2 [&_img:hover]:outline-[#3B82F6] [&_[data-email-object]]:transition-shadow [&_[data-email-object]:hover]:outline [&_[data-email-object]:hover]:outline-1 [&_[data-email-object]:hover]:outline-dashed [&_[data-email-object]:hover]:outline-[#93C5FD] [&_[data-email-object]]:rounded-md"
                         />
                       </div>
                     </>
@@ -1587,6 +2077,141 @@ export function TemplatesPanel({
                     <>
                       <div className="bg-white border-b border-[#CBD5E1] px-3 py-2 flex flex-wrap items-center justify-between gap-2 relative">
                         <div className="flex flex-wrap items-center gap-2">
+                          {/* Image Dropdown in Code Mode */}
+                          <div className="relative">
+                            <button
+                              type="button"
+                              onClick={() => toggleDropdown('image')}
+                              className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-[12px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                                openDropdown === 'image'
+                                  ? 'bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8]'
+                                  : 'bg-white border-[#CBD5E1] text-[#0F172A] hover:border-[#2563EB]'
+                              }`}
+                            >
+                              <ImagePlus className="h-4 w-4 text-[#2563EB]" />
+                              <span>Imagen</span>
+                              <I8ChevronDown className="h-3 w-3" />
+                            </button>
+
+                            {openDropdown === 'image' && (
+                              <ImageInsertPopover
+                                onInsertHtml={(html) => insertRichHtml(html)}
+                                onClose={() => setOpenDropdown(null)}
+                                onNotify={onNotify}
+                              />
+                            )}
+                          </div>
+
+                          {/* Objects Dropdown in Code Mode */}
+                          <div className="relative">
+                            <button
+                              type="button"
+                              onClick={() => toggleDropdown('objects')}
+                              className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-[12px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                                openDropdown === 'objects'
+                                  ? 'bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8]'
+                                  : 'bg-white border-[#CBD5E1] text-[#0F172A] hover:border-[#2563EB]'
+                              }`}
+                            >
+                              <Shapes className="h-4 w-4 text-[#2563EB]" />
+                              <span>Objetos</span>
+                              <I8ChevronDown className="h-3 w-3" />
+                            </button>
+
+                            {openDropdown === 'objects' && (
+                              <ObjectsInsertPopover
+                                senderName={senderAccount?.displayName ?? undefined}
+                                senderEmail={senderAccount?.email ?? undefined}
+                                onInsertHtml={(html) => insertRichHtml(html)}
+                                onOpenLinkForm={() => setOpenDropdown('link')}
+                                onOpenCtaForm={() => setOpenDropdown('cta')}
+                                onClose={() => setOpenDropdown(null)}
+                                onNotify={onNotify}
+                              />
+                            )}
+
+                            {openDropdown === 'link' && (
+                              <div className="absolute left-0 top-full mt-1.5 z-40 w-72 bg-white border border-[#94A3B8] rounded-lg shadow-xl p-3 space-y-2.5">
+                                <div className="flex items-center justify-between text-[12px] font-semibold text-[#0F172A]">
+                                  <span>Insertar enlace</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setOpenDropdown(null)}
+                                    className="p-0.5 rounded bg-white border border-transparent hover:border-[#CBD5E1]"
+                                  >
+                                    <I8Close className="h-4 w-4" />
+                                  </button>
+                                </div>
+                                <input
+                                  type="text"
+                                  value={linkText}
+                                  onChange={(e) => setLinkText(e.target.value)}
+                                  placeholder="Texto visible"
+                                  className="w-full h-8 px-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
+                                />
+                                <input
+                                  type="url"
+                                  value={linkUrl}
+                                  onChange={(e) => setLinkUrl(e.target.value)}
+                                  placeholder="https://tu-sitio.com"
+                                  className="w-full h-8 px-2.5 text-[12px] font-mono bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={handleInsertLink}
+                                  className="w-full h-8 text-[12px] font-medium text-white bg-[#0F172A] rounded-md hover:bg-[#1E293B]"
+                                >
+                                  Insertar enlace
+                                </button>
+                              </div>
+                            )}
+
+                            {openDropdown === 'cta' && (
+                              <div className="absolute left-0 top-full mt-1.5 z-40 w-72 bg-white border border-[#94A3B8] rounded-lg shadow-xl p-3 space-y-2.5">
+                                <div className="flex items-center justify-between text-[12px] font-semibold text-[#0F172A]">
+                                  <span>Insertar botón CTA</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setOpenDropdown(null)}
+                                    className="p-0.5 rounded bg-white border border-transparent hover:border-[#CBD5E1]"
+                                  >
+                                    <I8Close className="h-4 w-4" />
+                                  </button>
+                                </div>
+                                <input
+                                  type="text"
+                                  value={ctaText}
+                                  onChange={(e) => setCtaText(e.target.value)}
+                                  placeholder="Texto del botón"
+                                  className="w-full h-8 px-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
+                                />
+                                <input
+                                  type="url"
+                                  value={ctaUrl}
+                                  onChange={(e) => setCtaUrl(e.target.value)}
+                                  placeholder="https://tu-sitio.com"
+                                  className="w-full h-8 px-2.5 text-[12px] font-mono bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
+                                />
+                                <div className="flex items-center justify-between text-[12px] text-[#475569]">
+                                  <span>Color del botón</span>
+                                  <input
+                                    type="color"
+                                    value={ctaBg}
+                                    onChange={(e) => setCtaBg(e.target.value)}
+                                    className="h-6 w-9 p-0 border border-[#CBD5E1] rounded cursor-pointer bg-white"
+                                  />
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={handleInsertCta}
+                                  className="w-full h-8 text-[12px] font-medium text-white bg-[#0F172A] rounded-md hover:bg-[#1E293B]"
+                                >
+                                  Insertar botón
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
                           {/* Snippets Dropdown */}
                           <div className="relative">
                             <button
@@ -1721,16 +2346,18 @@ export function TemplatesPanel({
                 </div>
 
                 {/* Slim Status Footer */}
-                <div className="px-4 py-2 bg-white border-t border-[#CBD5E1] rounded-b-xl flex items-center justify-between text-[11px] text-[#64748B]">
+                <div className="px-4 py-2 bg-white border-t border-[#CBD5E1] rounded-b-xl flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B]">
                   <span>
                     {viewMode === 'editor'
-                      ? 'Editor visual sincronizado con Código HTML'
+                      ? 'Puedes arrastrar o pegar imágenes directo aquí · haz clic en una imagen u objeto para editarlo'
                       : 'Código HTML sincronizado con el editor visual'}
                   </span>
                   <span className="font-mono tabular-nums text-[#475569]">
                     {viewMode === 'code'
-                      ? `${codeLineCount} líneas · ${body.length} caracteres`
-                      : `${body.length} caracteres`}
+                      ? `${codeLineCount} líneas · ${Math.max(1, Math.round(body.length / 1024))} KB`
+                      : body.length > 4096
+                        ? `${Math.round(body.length / 1024)} KB / ${Math.round(TEMPLATE_BODY_MAX_CHARS / 1024)} KB`
+                        : `${body.length} caracteres`}
                   </span>
                 </div>
               </div>

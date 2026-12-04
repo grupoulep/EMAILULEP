@@ -18,8 +18,11 @@ import type {
   ClientUser,
   EmailTemplate,
   Folder,
+  SurveyFieldKey,
+  SurveyLink,
 } from '../types';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { SURVEY_FIELD_KEYS_SET } from './surveyFields';
 
 const ID_PATTERN = /^[a-zA-Z0-9_\-]+$/;
 const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
@@ -29,6 +32,7 @@ const MAX_FOLDER_IDS = 50;
 let cachedFolders: Folder[] = [];
 let cachedUsers: ClientUser[] = [];
 let cachedTemplates: EmailTemplate[] = [];
+let cachedSurveys: SurveyLink[] = [];
 let cachedAuditLogs: AuditLogEntry[] = [];
 const pendingAuditSaveIds = new Set<string>();
 
@@ -136,6 +140,79 @@ function mapContactDoc(data: DocumentData, docId: string): ClientUser {
       : [],
     status: normalizeStatus(data.status),
     notes: String(data.notes ?? ''),
+    surveyId: typeof data.surveyId === 'string' ? data.surveyId : null,
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
+function normalizeSurveyFields(raw: unknown): SurveyFieldKey[] {
+  if (!Array.isArray(raw)) return ['fullName', 'email'];
+  const seen = new Set<SurveyFieldKey>();
+  const out: SurveyFieldKey[] = [];
+  for (const item of raw) {
+    const key = String(item ?? '') as SurveyFieldKey;
+    if (SURVEY_FIELD_KEYS_SET.has(key) && !seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+      if (out.length >= 14) break;
+    }
+  }
+  if (!seen.has('email')) {
+    out.unshift('email');
+  }
+  return out;
+}
+
+function normalizeSurveyRequiredFields(
+  raw: unknown,
+  includedFields: SurveyFieldKey[],
+): SurveyFieldKey[] {
+  const includedSet = new Set<SurveyFieldKey>(includedFields);
+  const out: SurveyFieldKey[] = [];
+  const seen = new Set<SurveyFieldKey>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const key = String(item ?? '') as SurveyFieldKey;
+      if (includedSet.has(key) && !seen.has(key)) {
+        seen.add(key);
+        out.push(key);
+      }
+    }
+  }
+  if (includedSet.has('email') && !seen.has('email')) {
+    out.unshift('email');
+  }
+  return out;
+}
+
+function mapSurveyDoc(data: DocumentData, docId: string): SurveyLink {
+  const fields = normalizeSurveyFields(data.fields);
+  const requiredFields = normalizeSurveyRequiredFields(
+    data.requiredFields,
+    fields,
+  );
+  const rawMaxUses = Number(data.maxUses ?? 0);
+  const maxUses =
+    Number.isFinite(rawMaxUses) && rawMaxUses >= 0
+      ? Math.min(100000, Math.trunc(rawMaxUses))
+      : 0;
+  const rawUsesCount = Number(data.usesCount ?? 0);
+  const usesCount =
+    Number.isFinite(rawUsesCount) && rawUsesCount >= 0
+      ? Math.min(1000000, Math.trunc(rawUsesCount))
+      : 0;
+  return {
+    id: String(data.id ?? docId),
+    title: String(data.title ?? 'Registro de datos'),
+    description: String(data.description ?? ''),
+    fields,
+    requiredFields,
+    folderIds: normalizeFolderIds(data.folderIds),
+    isActive: data.isActive !== false,
+    maxUses,
+    usesCount,
+    expiresAt: toIsoString(data.expiresAt),
     createdAt: toIsoString(data.createdAt),
     updatedAt: toIsoString(data.updatedAt),
   };
@@ -189,6 +266,7 @@ export interface WorkspaceSnapshot {
   folders: Folder[];
   users: ClientUser[];
   templates: EmailTemplate[];
+  surveys: SurveyLink[];
   auditLogs: AuditLogEntry[];
 }
 
@@ -197,6 +275,7 @@ export function getCachedWorkspaceData(): WorkspaceSnapshot {
     folders: cachedFolders,
     users: cachedUsers,
     templates: cachedTemplates,
+    surveys: cachedSurveys,
     auditLogs: cachedAuditLogs,
   };
 }
@@ -209,14 +288,22 @@ export function subscribeWorkspaceData(
   let foldersLoaded = false;
   let contactsLoaded = false;
   let templatesLoaded = false;
+  let surveysLoaded = false;
   let auditLoaded = false;
 
   const emitIfReady = () => {
-    if (foldersLoaded && contactsLoaded && templatesLoaded && auditLoaded) {
+    if (
+      foldersLoaded &&
+      contactsLoaded &&
+      templatesLoaded &&
+      surveysLoaded &&
+      auditLoaded
+    ) {
       onUpdate({
         folders: cachedFolders,
         users: cachedUsers,
         templates: cachedTemplates,
+        surveys: cachedSurveys,
         auditLogs: cachedAuditLogs,
       });
     }
@@ -266,6 +353,18 @@ export function subscribeWorkspaceData(
     (err) => handleErr(err, 'templates'),
   );
 
+  const unsubSurveys = onSnapshot(
+    query(collection(db, 'surveys'), where('ownerId', '==', ownerId)),
+    (snap) => {
+      cachedSurveys = snap.docs
+        .map((d) => mapSurveyDoc(d.data(), d.id))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      surveysLoaded = true;
+      emitIfReady();
+    },
+    (err) => handleErr(err, 'surveys'),
+  );
+
   const unsubAudit = onSnapshot(
     query(collection(db, 'auditLogs'), where('ownerId', '==', ownerId)),
     (snap) => {
@@ -282,10 +381,12 @@ export function subscribeWorkspaceData(
     unsubFolders();
     unsubContacts();
     unsubTemplates();
+    unsubSurveys();
     unsubAudit();
     cachedFolders = [];
     cachedUsers = [];
     cachedTemplates = [];
+    cachedSurveys = [];
     cachedAuditLogs = [];
     pendingAuditSaveIds.clear();
   };
@@ -827,7 +928,7 @@ export async function createTemplateDoc(
   const ownerId = requireUid();
   const name = clampTrimmed(payload.name, 160);
   const subject = clampTrimmed(payload.subject, 300);
-  const body = clampString(payload.body, 100000);
+  const body = clampString(payload.body, 750000);
 
   if (!name) {
     throw new Error('Debes asignar un nombre a la plantilla.');
@@ -900,7 +1001,7 @@ export async function updateTemplateDoc(
     }
   }
   if (payload.body !== undefined) {
-    next.body = clampString(payload.body, 100000);
+    next.body = clampString(payload.body, 750000);
     updates.body = next.body;
   }
 
@@ -997,4 +1098,191 @@ export async function persistAuditLogs(entries: AuditLogEntry[]): Promise<void> 
       handleFirestoreError(err, OperationType.CREATE, path);
     }
   }
+}
+
+// --- SURVEY LINKS (ENCUESTA) CRUD ---
+function makeSecureSurveyToken(): string {
+  const bytes = new Uint8Array(12);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `ENC-${hex}`;
+}
+
+export async function createSurveyDoc(payload: {
+  title: string;
+  description?: string;
+  fields: SurveyFieldKey[];
+  requiredFields: SurveyFieldKey[];
+  folderIds?: string[];
+  maxUses?: number;
+  expiresAt: string;
+}): Promise<SurveyLink> {
+  const ownerId = requireUid();
+  const title = clampTrimmed(payload.title, 160);
+  if (!title) {
+    throw new Error('Debes ingresar un título para la encuesta.');
+  }
+
+  const expiresDate = new Date(payload.expiresAt);
+  if (Number.isNaN(expiresDate.getTime()) || expiresDate.getTime() <= Date.now()) {
+    throw new Error('La vigencia debe ser una fecha y hora futura.');
+  }
+
+  const id = makeSecureSurveyToken();
+  const description = clampTrimmed(payload.description, 600);
+  const fields = normalizeSurveyFields(payload.fields);
+  const requiredFields = normalizeSurveyRequiredFields(
+    payload.requiredFields,
+    fields,
+  );
+  const validFolderIds = new Set(cachedFolders.map((f) => f.id));
+  const folderIds = normalizeFolderIds(payload.folderIds, validFolderIds);
+  const rawMaxUses = Number(payload.maxUses ?? 0);
+  const maxUses =
+    Number.isFinite(rawMaxUses) && rawMaxUses >= 0
+      ? Math.min(100000, Math.trunc(rawMaxUses))
+      : 0;
+  const nowIso = new Date().toISOString();
+
+  const path = `surveys/${id}`;
+  try {
+    await setDoc(doc(db, 'surveys', id), {
+      id,
+      ownerId,
+      title,
+      description,
+      fields,
+      requiredFields,
+      folderIds,
+      isActive: true,
+      maxUses,
+      usesCount: 0,
+      expiresAt: Timestamp.fromDate(expiresDate),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+
+  return {
+    id,
+    title,
+    description,
+    fields,
+    requiredFields,
+    folderIds,
+    isActive: true,
+    maxUses,
+    usesCount: 0,
+    expiresAt: expiresDate.toISOString(),
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export async function updateSurveyDoc(
+  id: string,
+  payload: Partial<{
+    title: string;
+    description: string;
+    fields: SurveyFieldKey[];
+    requiredFields: SurveyFieldKey[];
+    folderIds: string[];
+    isActive: boolean;
+    maxUses: number;
+    expiresAt: string;
+  }>,
+): Promise<SurveyLink> {
+  requireUid();
+  const existing = cachedSurveys.find((s) => s.id === id);
+  if (!existing) {
+    throw new Error('Encuesta no encontrada.');
+  }
+
+  const updates: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  const next: SurveyLink = {
+    ...existing,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (payload.title !== undefined) {
+    const trimmed = clampTrimmed(payload.title, 160);
+    if (trimmed) {
+      next.title = trimmed;
+      updates.title = trimmed;
+    }
+  }
+  if (payload.description !== undefined) {
+    next.description = clampTrimmed(payload.description, 600);
+    updates.description = next.description;
+  }
+  if (payload.fields !== undefined) {
+    next.fields = normalizeSurveyFields(payload.fields);
+    updates.fields = next.fields;
+    next.requiredFields = normalizeSurveyRequiredFields(
+      payload.requiredFields ?? next.requiredFields,
+      next.fields,
+    );
+    updates.requiredFields = next.requiredFields;
+  } else if (payload.requiredFields !== undefined) {
+    next.requiredFields = normalizeSurveyRequiredFields(
+      payload.requiredFields,
+      next.fields,
+    );
+    updates.requiredFields = next.requiredFields;
+  }
+  if (payload.folderIds !== undefined) {
+    const validFolderIds = new Set(cachedFolders.map((f) => f.id));
+    next.folderIds = normalizeFolderIds(payload.folderIds, validFolderIds);
+    updates.folderIds = next.folderIds;
+  }
+  if (payload.isActive !== undefined) {
+    next.isActive = Boolean(payload.isActive);
+    updates.isActive = next.isActive;
+  }
+  if (payload.maxUses !== undefined) {
+    const parsedMax = Number(payload.maxUses);
+    next.maxUses =
+      Number.isFinite(parsedMax) && parsedMax >= 0
+        ? Math.min(100000, Math.trunc(parsedMax))
+        : 0;
+    updates.maxUses = next.maxUses;
+  }
+  if (payload.expiresAt !== undefined) {
+    const expiresDate = new Date(payload.expiresAt);
+    if (Number.isNaN(expiresDate.getTime())) {
+      throw new Error('Fecha de vigencia inválida.');
+    }
+    next.expiresAt = expiresDate.toISOString();
+    updates.expiresAt = Timestamp.fromDate(expiresDate);
+  }
+
+  const path = `surveys/${id}`;
+  try {
+    await updateDoc(doc(db, 'surveys', id), updates);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+
+  return next;
+}
+
+export async function deleteSurveyDoc(id: string): Promise<{ deleted: boolean }> {
+  requireUid();
+  const path = `surveys/${id}`;
+  try {
+    await deleteDoc(doc(db, 'surveys', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+  return { deleted: true };
 }

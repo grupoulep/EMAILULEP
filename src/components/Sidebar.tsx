@@ -9,6 +9,7 @@ import {
   I8PanelClose,
   I8PanelOpen,
   I8SendPlane,
+  I8SurveyLink,
   I8TemplateDoc,
   I8UsersSheet,
 } from './Icons8';
@@ -17,6 +18,7 @@ interface SidebarProps {
   activeSection: SidebarSection;
   onSelectSection: (section: SidebarSection) => void;
   userCount: number;
+  surveyCount: number;
   folderCount: number;
   templateCount: number;
   queue: QueueState;
@@ -29,6 +31,7 @@ export function Sidebar({
   activeSection,
   onSelectSection,
   userCount,
+  surveyCount,
   folderCount,
   templateCount,
   queue,
@@ -60,6 +63,12 @@ export function Sidebar({
       label: 'Registrar usuarios',
       Icon: I8UsersSheet,
       meta: String(userCount),
+    },
+    {
+      id: 'encuesta',
+      label: 'Encuesta',
+      Icon: I8SurveyLink,
+      meta: String(surveyCount),
     },
     {
       id: 'carpetas',

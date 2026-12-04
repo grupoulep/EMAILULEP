@@ -27,6 +27,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidSurveyToken(id) {
+      return id is string && id.size() >= 12 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isOwner(ownerId) {
       return isSignedIn() && ownerId == request.auth.uid;
     }
@@ -35,6 +39,27 @@ service cloud.firestore {
       return list is list
         && list.size() <= 50
         && (list.size() == 0 || isValidId(list[0]));
+    }
+
+    function isValidSurveyFieldList(list) {
+      return list is list
+        && list.size() >= 1
+        && list.size() <= 14
+        && list.hasOnly([
+          'fullName', 'email', 'company', 'phone', 'role',
+          'department', 'city', 'country', 'address', 'documentId',
+          'customField1', 'customField2', 'customField3', 'notes'
+        ]);
+    }
+
+    function isValidSurveyRequiredList(list) {
+      return list is list
+        && list.size() <= 14
+        && list.hasOnly([
+          'fullName', 'email', 'company', 'phone', 'role',
+          'department', 'city', 'country', 'address', 'documentId',
+          'customField1', 'customField2', 'customField3', 'notes'
+        ]);
     }
 
     // --- Validation Blueprints (Anti-Update-Gap) ---
@@ -56,19 +81,9 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidContact(data) {
-      return data.keys().hasAll([
-          'id', 'ownerId', 'fullName', 'email', 'company', 'phone', 'role', 'folderIds', 'status', 'notes', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'id', 'ownerId', 'fullName', 'email', 'company', 'phone', 'role',
-          'department', 'city', 'country', 'address', 'documentId',
-          'customField1', 'customField2', 'customField3',
-          'folderIds', 'status', 'notes', 'createdAt', 'updatedAt'
-        ])
-        && isValidId(data.id)
+    function isValidContactFields(data) {
+      return isValidId(data.id)
         && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
         && data.fullName is string && data.fullName.size() <= 160
         && data.email is string && data.email.size() <= 254
         && data.company is string && data.company.size() <= 160
@@ -82,11 +97,108 @@ service cloud.firestore {
         && (!('customField1' in data) || (data.customField1 is string && data.customField1.size() <= 250))
         && (!('customField2' in data) || (data.customField2 is string && data.customField2.size() <= 250))
         && (!('customField3' in data) || (data.customField3 is string && data.customField3.size() <= 250))
+        && (!('surveyId' in data) || data.surveyId == null || isValidSurveyToken(data.surveyId))
         && isValidFolderIdsList(data.folderIds)
         && data.status is string && data.status in ['activo', 'pendiente', 'inactivo']
         && data.notes is string && data.notes.size() <= 1000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidContact(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'fullName', 'email', 'company', 'phone', 'role', 'folderIds', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'fullName', 'email', 'company', 'phone', 'role',
+          'department', 'city', 'country', 'address', 'documentId',
+          'customField1', 'customField2', 'customField3', 'surveyId',
+          'folderIds', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidContactFields(data)
+        && data.ownerId == request.auth.uid;
+    }
+
+    function isValidPublicSurveyContact(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'fullName', 'email', 'company', 'phone', 'role',
+          'department', 'city', 'country', 'address', 'documentId',
+          'customField1', 'customField2', 'customField3', 'surveyId',
+          'folderIds', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'fullName', 'email', 'company', 'phone', 'role',
+          'department', 'city', 'country', 'address', 'documentId',
+          'customField1', 'customField2', 'customField3', 'surveyId',
+          'folderIds', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidContactFields(data)
+        && isValidSurveyToken(data.surveyId)
+        && data.email.size() >= 3
+        && data.status == 'activo';
+    }
+
+    function isSurveyUnderLimit(surveyData) {
+      return !('maxUses' in surveyData)
+        || surveyData.maxUses == 0
+        || (
+          (!('usesCount' in surveyData) && surveyData.maxUses >= 1)
+          || ('usesCount' in surveyData && surveyData.usesCount < surveyData.maxUses)
+        );
+    }
+
+    function isSurveyIncrementedAtomically(surveyId, beforeData) {
+      return getAfter(/databases/$(database)/documents/surveys/$(surveyId)).data.usesCount
+        == (('usesCount' in beforeData ? beforeData.usesCount : 0) + 1);
+    }
+
+    function matchesActiveSurvey(data) {
+      return exists(/databases/$(database)/documents/surveys/$(data.surveyId))
+        && get(/databases/$(database)/documents/surveys/$(data.surveyId)).data.isActive == true
+        && get(/databases/$(database)/documents/surveys/$(data.surveyId)).data.expiresAt > request.time
+        && isSurveyUnderLimit(get(/databases/$(database)/documents/surveys/$(data.surveyId)).data)
+        && data.ownerId == get(/databases/$(database)/documents/surveys/$(data.surveyId)).data.ownerId
+        && data.folderIds == get(/databases/$(database)/documents/surveys/$(data.surveyId)).data.folderIds
+        && isSurveyIncrementedAtomically(
+          data.surveyId,
+          get(/databases/$(database)/documents/surveys/$(data.surveyId)).data
+        );
+    }
+
+    function isValidSurveyShape(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'description', 'fields', 'requiredFields',
+          'folderIds', 'isActive', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'description', 'fields', 'requiredFields',
+          'folderIds', 'isActive', 'maxUses', 'usesCount', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidSurveyToken(data.id)
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.description is string && data.description.size() <= 600
+        && isValidSurveyFieldList(data.fields)
+        && isValidSurveyRequiredList(data.requiredFields)
+        && isValidFolderIdsList(data.folderIds)
+        && data.isActive is bool
+        && (!('maxUses' in data) || (data.maxUses is int && data.maxUses >= 0 && data.maxUses <= 100000))
+        && (!('usesCount' in data) || (data.usesCount is int && data.usesCount >= 0 && data.usesCount <= 1000000))
+        && data.expiresAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSurveyCreate(data) {
+      return isValidSurveyShape(data)
+        && data.ownerId == request.auth.uid
+        && 'maxUses' in data
+        && 'usesCount' in data;
+    }
+
+    function isValidSurveyOwnerUpdate(data) {
+      return isValidSurveyShape(data)
+        && data.ownerId == request.auth.uid;
     }
 
     function isValidTemplate(data) {
@@ -101,7 +213,7 @@ service cloud.firestore {
         && data.ownerId == request.auth.uid
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
         && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 300
-        && data.body is string && data.body.size() <= 100000
+        && data.body is string && data.body.size() <= 750000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -197,12 +309,23 @@ service cloud.firestore {
     match /contacts/{contactId} {
       allow get: if isSignedIn() && isValidId(contactId) && isOwner(existing().ownerId);
       allow list: if isSignedIn() && isOwner(existing().ownerId);
-      allow create: if isVerified()
-        && isValidId(contactId)
-        && isValidContact(incoming())
-        && incoming().id == contactId
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+      allow create: if (
+        // Action: Verified owner creates a contact directly
+        (isVerified()
+          && isValidId(contactId)
+          && isValidContact(incoming())
+          && incoming().id == contactId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time)
+        ||
+        // Action: Public respondent registers via an active, unexpired unique survey link under its usage limit
+        (isValidId(contactId)
+          && isValidPublicSurveyContact(incoming())
+          && incoming().id == contactId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && matchesActiveSurvey(incoming()))
+      );
       allow update: if isVerified()
         && isValidId(contactId)
         && isValidContact(incoming())
@@ -227,6 +350,55 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
         );
       allow delete: if isVerified() && isValidId(contactId) && isOwner(existing().ownerId);
+    }
+
+    match /surveys/{surveyId} {
+      // Single-document lookup by unguessable survey token (contains no PII); list is strictly owner-only.
+      allow get: if isValidSurveyToken(surveyId);
+      allow list: if isSignedIn() && isOwner(existing().ownerId);
+      allow create: if isVerified()
+        && isValidSurveyToken(surveyId)
+        && isValidSurveyCreate(incoming())
+        && incoming().id == surveyId
+        && incoming().usesCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if (
+        // Action: Verified owner edits survey configuration, usage limit, or expiration
+        (isVerified()
+          && isValidSurveyToken(surveyId)
+          && isValidSurveyOwnerUpdate(incoming())
+          && isOwner(existing().ownerId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'fields', 'requiredFields',
+              'folderIds', 'isActive', 'maxUses', 'expiresAt', 'updatedAt'
+            ])
+            ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'expiresAt', 'updatedAt'])
+            ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['maxUses', 'isActive', 'updatedAt'])
+          ))
+        ||
+        // Action: Public respondent atomically increments usesCount by +1 while survey is active, unexpired, and under limit
+        (isValidSurveyToken(surveyId)
+          && isValidSurveyShape(incoming())
+          && existing().isActive == true
+          && existing().expiresAt > request.time
+          && isSurveyUnderLimit(existing())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['usesCount', 'updatedAt'])
+          && incoming().usesCount is int
+          && incoming().usesCount == (('usesCount' in existing() ? existing().usesCount : 0) + 1))
+      );
+      allow delete: if isVerified() && isValidSurveyToken(surveyId) && isOwner(existing().ownerId);
     }
 
     match /templates/{templateId} {

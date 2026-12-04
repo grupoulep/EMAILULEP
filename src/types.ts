@@ -1,5 +1,6 @@
 export type SidebarSection =
   | 'registrar'
+  | 'encuesta'
   | 'carpetas'
   | 'plantillas'
   | 'enviar'
@@ -12,6 +13,37 @@ export interface GmailAccountInfo {
 }
 
 export type ClientStatus = 'activo' | 'pendiente' | 'inactivo';
+
+export type SurveyFieldKey =
+  | 'fullName'
+  | 'email'
+  | 'company'
+  | 'phone'
+  | 'role'
+  | 'department'
+  | 'city'
+  | 'country'
+  | 'address'
+  | 'documentId'
+  | 'customField1'
+  | 'customField2'
+  | 'customField3'
+  | 'notes';
+
+export interface SurveyLink {
+  id: string;
+  title: string;
+  description: string;
+  fields: SurveyFieldKey[];
+  requiredFields: SurveyFieldKey[];
+  folderIds: string[];
+  isActive: boolean;
+  maxUses: number;
+  usesCount: number;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface Folder {
   id: string;
@@ -41,6 +73,7 @@ export interface ClientUser {
   folderIds: string[];
   status: ClientStatus;
   notes: string;
+  surveyId?: string | null;
   createdAt: string;
   updatedAt: string;
 }

@@ -11,6 +11,7 @@ import {
   I8Plus,
   I8Save,
   I8Search,
+  I8SurveyLink,
   I8Trash,
   I8Upload,
 } from './Icons8';
@@ -32,6 +33,7 @@ interface RegisterUsersPanelProps {
   initialFolderFilter?: string | null;
   highlightMissingCells?: Record<string, string[]> | null;
   onClearMissingHighlight?: () => void;
+  onOpenSurvey?: () => void;
   onNotify: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
@@ -221,6 +223,7 @@ export function RegisterUsersPanel({
   initialFolderFilter = 'all',
   highlightMissingCells = null,
   onClearMissingHighlight,
+  onOpenSurvey,
   onNotify,
 }: RegisterUsersPanelProps) {
   const [search, setSearch] = useState('');
@@ -917,8 +920,19 @@ export function RegisterUsersPanel({
           </div>
         </div>
 
-        {/* Compact Excel Dropdown + Nueva Fila */}
-        <div className="flex items-center gap-2">
+        {/* Compact Encuesta + Excel Dropdown + Nueva Fila */}
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenSurvey && (
+            <button
+              type="button"
+              onClick={onOpenSurvey}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-[13px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#2563EB] hover:text-[#1D4ED8] transition-colors whitespace-nowrap shrink-0"
+            >
+              <I8SurveyLink className="h-4 w-4" />
+              <span>Encuesta</span>
+            </button>
+          )}
+
           <input
             ref={fileInputRef}
             type="file"
@@ -1316,7 +1330,7 @@ export function RegisterUsersPanel({
                     <input
                       autoFocus
                       type={isEmail ? 'email' : 'text'}
-                      value={editValue}
+                      value={editValue ?? ''}
                       onChange={(e) => setEditValue(e.target.value)}
                       onBlur={() => commitEdit(user, field, editValue)}
                       onKeyDown={(e) => {
@@ -1485,7 +1499,7 @@ export function RegisterUsersPanel({
                 >
                   <input
                     type={col.isEmail ? 'email' : 'text'}
-                    value={draftRow[col.field]}
+                    value={draftRow[col.field] ?? ''}
                     onChange={(e) =>
                       setDraftRow((r) => ({
                         ...r,

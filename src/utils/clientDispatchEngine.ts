@@ -57,6 +57,58 @@ function encodeMimeHeader(value: string): string {
   return `=?UTF-8?B?${utf8ToBase64(clean)}?=`;
 }
 
+interface InlineMimeImage {
+  cid: string;
+  mimeType: string;
+  ext: string;
+  base64Data: string;
+}
+
+function extractInlineImagesForMime(htmlBody: string): {
+  cleanedHtml: string;
+  inlineImages: InlineMimeImage[];
+} {
+  // Strip editor-only helper attributes before sending
+  const withoutHelperAttrs = htmlBody.replace(
+    /\sdata-email-object=(?:"[^"]*"|'[^']*')/gi,
+    '',
+  );
+
+  const inlineImages: InlineMimeImage[] = [];
+  const dataUriToCid = new Map<string, string>();
+
+  const cleanedHtml = withoutHelperAttrs.replace(
+    /src=(["'])(data:image\/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=\s]+))\1/gi,
+    (_match, quote: string, fullUri: string, rawSubtype: string, rawB64: string) => {
+      const normalizedSubtype =
+        rawSubtype.toLowerCase() === 'jpg' ? 'jpeg' : rawSubtype.toLowerCase();
+      const compactB64 = rawB64.replace(/\s+/g, '');
+      const cacheKey = `${normalizedSubtype}:${compactB64}`;
+
+      let cid = dataUriToCid.get(cacheKey);
+      if (!cid) {
+        const index = inlineImages.length + 1;
+        cid = `img-${index}-${Date.now().toString(36)}@emailulep.local`;
+        const ext = normalizedSubtype === 'jpeg' ? 'jpg' : normalizedSubtype;
+        inlineImages.push({
+          cid,
+          mimeType: `image/${normalizedSubtype}`,
+          ext,
+          base64Data: compactB64,
+        });
+        dataUriToCid.set(cacheKey, cid);
+      }
+      return `src=${quote}cid:${cid}${quote}`;
+    },
+  );
+
+  return { cleanedHtml, inlineImages };
+}
+
+function wrapBase64Lines(b64: string): string {
+  return b64.replace(/.{1,76}/g, '$&\r\n').trimEnd();
+}
+
 function buildRawGmailMimeMessage(params: {
   to: string;
   subject: string;
@@ -64,9 +116,6 @@ function buildRawGmailMimeMessage(params: {
   fromEmail?: string | null;
 }): string {
   const html = isHtmlBody(params.body);
-  const contentType = html
-    ? 'text/html; charset="UTF-8"'
-    : 'text/plain; charset="UTF-8"';
 
   const headers: string[] = ['MIME-Version: 1.0'];
   if (params.fromEmail && params.fromEmail.trim()) {
@@ -74,11 +123,57 @@ function buildRawGmailMimeMessage(params: {
   }
   headers.push(`To: ${params.to.trim()}`);
   headers.push(`Subject: ${encodeMimeHeader(params.subject || '(Sin asunto)')}`);
-  headers.push(`Content-Type: ${contentType}`);
-  headers.push('Content-Transfer-Encoding: base64');
 
-  const bodyBase64 = utf8ToBase64(params.body ?? '');
-  const wrappedBody = bodyBase64.replace(/.{1,76}/g, '$&\r\n').trimEnd();
+  if (html) {
+    const { cleanedHtml, inlineImages } = extractInlineImagesForMime(
+      params.body ?? '',
+    );
+
+    if (inlineImages.length > 0) {
+      const boundary = `----=_EmailULEP_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      headers.push(`Content-Type: multipart/related; boundary="${boundary}"`);
+
+      const parts: string[] = [];
+      const htmlPartBody = wrapBase64Lines(utf8ToBase64(cleanedHtml));
+      parts.push(
+        [
+          `--${boundary}`,
+          'Content-Type: text/html; charset="UTF-8"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          htmlPartBody,
+        ].join('\r\n'),
+      );
+
+      inlineImages.forEach((img, idx) => {
+        const fileName = `imagen-${idx + 1}.${img.ext}`;
+        parts.push(
+          [
+            `--${boundary}`,
+            `Content-Type: ${img.mimeType}; name="${fileName}"`,
+            'Content-Transfer-Encoding: base64',
+            `Content-ID: <${img.cid}>`,
+            `Content-Disposition: inline; filename="${fileName}"`,
+            '',
+            wrapBase64Lines(img.base64Data),
+          ].join('\r\n'),
+        );
+      });
+
+      const mime = `${headers.join('\r\n')}\r\n\r\n${parts.join('\r\n')}\r\n--${boundary}--`;
+      return utf8ToBase64Url(mime);
+    }
+
+    headers.push('Content-Type: text/html; charset="UTF-8"');
+    headers.push('Content-Transfer-Encoding: base64');
+    const wrappedBody = wrapBase64Lines(utf8ToBase64(cleanedHtml));
+    const mime = `${headers.join('\r\n')}\r\n\r\n${wrappedBody}`;
+    return utf8ToBase64Url(mime);
+  }
+
+  headers.push('Content-Type: text/plain; charset="UTF-8"');
+  headers.push('Content-Transfer-Encoding: base64');
+  const wrappedBody = wrapBase64Lines(utf8ToBase64(params.body ?? ''));
   const mime = `${headers.join('\r\n')}\r\n\r\n${wrappedBody}`;
 
   return utf8ToBase64Url(mime);

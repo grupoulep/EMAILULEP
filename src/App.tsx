@@ -11,9 +11,11 @@ import {
   I8InfoCircle,
   I8SuccessCircle,
 } from './components/Icons8';
+import { PublicSurveyView } from './components/PublicSurveyView';
 import { RegisterUsersPanel } from './components/RegisterUsersPanel';
 import { SendPanel } from './components/SendPanel';
 import { Sidebar } from './components/Sidebar';
+import { SurveyPanel } from './components/SurveyPanel';
 import { TemplatesPanel } from './components/TemplatesPanel';
 import type {
   AuditLogEntry,
@@ -38,6 +40,7 @@ import {
   subscribeSaveStatus,
   type SaveStatusSnapshot,
 } from './utils/saveStatus';
+import { getPublicSurveyTokenFromLocation } from './utils/surveyFields';
 
 interface ToastNotification {
   id: number;
@@ -76,7 +79,21 @@ function mergeAuditLogs(
   );
 }
 
+
 export default function App() {
+  const [publicSurveyToken] = useState<string | null>(() =>
+    getPublicSurveyTokenFromLocation(),
+  );
+
+  // Exclusive survey link mode: ONLY renders the survey form — zero access to the rest of the platform
+  if (publicSurveyToken) {
+    return <PublicSurveyView surveyId={publicSurveyToken} />;
+  }
+
+  return <MainWorkspace />;
+}
+
+function MainWorkspace() {
   const [activeSection, setActiveSection] =
     useState<SidebarSection>('registrar');
   const [authReady, setAuthReady] = useState(false);
@@ -381,6 +398,14 @@ export default function App() {
           }
         }}
         userCount={workspaceData.users.length}
+        surveyCount={
+          workspaceData.surveys.filter(
+            (s) =>
+              s.isActive &&
+              new Date(s.expiresAt).getTime() > Date.now() &&
+              (s.maxUses === 0 || s.usesCount < s.maxUses),
+          ).length
+        }
         folderCount={workspaceData.folders.length}
         templateCount={workspaceData.templates.length}
         queue={queueState}
@@ -398,6 +423,17 @@ export default function App() {
             initialFolderFilter={sheetFolderFilter ?? 'all'}
             highlightMissingCells={missingCellsHighlight}
             onClearMissingHighlight={() => setMissingCellsHighlight(null)}
+            onOpenSurvey={() => setActiveSection('encuesta')}
+            onNotify={notify}
+          />
+        )}
+
+        {activeSection === 'encuesta' && (
+          <SurveyPanel
+            surveys={workspaceData.surveys}
+            folders={workspaceData.folders}
+            users={workspaceData.users}
+            onGoToUsers={() => setActiveSection('registrar')}
             onNotify={notify}
           />
         )}

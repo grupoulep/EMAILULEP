@@ -1,4 +1,9 @@
-import type { ClientUser, EmailTemplate, Folder } from '../types';
+import type {
+  ClientUser,
+  EmailTemplate,
+  Folder,
+  SurveyFieldKey,
+} from '../types';
 import {
   clientDispatchEngine,
   sendEmailViaBrowserGmail,
@@ -9,13 +14,16 @@ import {
   bulkImportContactsDocs,
   createContactDoc,
   createFolderDoc,
+  createSurveyDoc,
   createTemplateDoc,
   deleteContactDoc,
   deleteFolderDoc,
+  deleteSurveyDoc,
   deleteTemplateDoc,
   getCachedWorkspaceData,
   updateContactDoc,
   updateFolderDoc,
+  updateSurveyDoc,
   updateTemplateDoc,
 } from './firestoreDb';
 import { trackSave } from './saveStatus';
@@ -104,6 +112,46 @@ export const api = {
       saving: 'Eliminando plantilla...',
       saved: 'Plantilla eliminada',
       error: 'No se pudo eliminar la plantilla',
+    }),
+
+  // Surveys (Encuesta unique registration links)
+  createSurvey: (payload: {
+    title: string;
+    description?: string;
+    fields: SurveyFieldKey[];
+    requiredFields: SurveyFieldKey[];
+    folderIds?: string[];
+    maxUses?: number;
+    expiresAt: string;
+  }) =>
+    trackSave(() => createSurveyDoc(payload), {
+      saving: 'Creando enlace de encuesta...',
+      saved: 'Encuesta creada y guardada',
+      error: 'No se pudo crear la encuesta',
+    }),
+  updateSurvey: (
+    id: string,
+    payload: Partial<{
+      title: string;
+      description: string;
+      fields: SurveyFieldKey[];
+      requiredFields: SurveyFieldKey[];
+      folderIds: string[];
+      isActive: boolean;
+      maxUses: number;
+      expiresAt: string;
+    }>,
+  ) =>
+    trackSave(() => updateSurveyDoc(id, payload), {
+      saving: 'Guardando encuesta...',
+      saved: 'Encuesta actualizada',
+      error: 'No se pudo actualizar la encuesta',
+    }),
+  deleteSurvey: (id: string) =>
+    trackSave(() => deleteSurveyDoc(id), {
+      saving: 'Eliminando encuesta...',
+      saved: 'Encuesta eliminada',
+      error: 'No se pudo eliminar la encuesta',
     }),
 
   // Dispatch Engine (100% browser-native Gmail API dispatch — works on GitHub Pages & locally)

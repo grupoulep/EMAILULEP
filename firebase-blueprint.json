@@ -139,6 +139,12 @@
           "type": "string",
           "maxLength": 1000
         },
+        "surveyId": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -192,7 +198,7 @@
         },
         "body": {
           "type": "string",
-          "maxLength": 100000
+          "maxLength": 750000
         },
         "createdAt": {
           "type": "string",
@@ -311,6 +317,84 @@
         "checks",
         "createdAt"
       ]
+    },
+    "Survey": {
+      "title": "Survey",
+      "description": "Enlace público de encuesta con vigencia y límite de usos para registro de contactos.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "fields": {
+          "type": "array",
+          "description": "Ordered list of contact field keys displayed in the survey (1 to 14 items)."
+        },
+        "requiredFields": {
+          "type": "array",
+          "description": "Subset of survey fields that respondents must fill."
+        },
+        "folderIds": {
+          "type": "array",
+          "description": "Optional list of folder IDs automatically assigned to new respondents (max 50)."
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "maxUses": {
+          "type": "integer",
+          "description": "0 for unlimited uses, 1 for single-use, or custom positive integer limit up to 100000."
+        },
+        "usesCount": {
+          "type": "integer",
+          "description": "Atomically incremented count of submissions received via this survey link."
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "description",
+        "fields",
+        "requiredFields",
+        "folderIds",
+        "isActive",
+        "maxUses",
+        "usesCount",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -321,6 +405,10 @@
     "/contacts/{contactId}": {
       "schema": { "$ref": "#/entities/Contact" },
       "description": "User-owned contact directory with PII strictly isolated to ownerId."
+    },
+    "/surveys/{surveyId}": {
+      "schema": { "$ref": "#/entities/Survey" },
+      "description": "Publicly readable (single-doc by unguessable token) survey links with expiration and usage caps."
     },
     "/templates/{templateId}": {
       "schema": { "$ref": "#/entities/EmailTemplate" },

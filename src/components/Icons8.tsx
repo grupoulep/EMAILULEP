@@ -776,3 +776,30 @@ export function I8Disconnect(props: IconProps) {
     </svg>
   );
 }
+
+export function I8SurveyLink(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      {/* iOS clipboard/form tile with checklist & link accent */}
+      <rect x="3.5" y="3" width="17" height="18.5" rx="4.2" fill="url(#g8-full)" />
+      <rect x="8.2" y="1.8" width="7.6" height="3.2" rx="1.6" fill="url(#g8-blue-green)" />
+      <path
+        d="M7.4 10.1L8.9 11.6L11.5 8.8"
+        stroke="#FFFFFF"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <rect x="13.2" y="9.4" width="4.4" height="1.8" rx="0.9" fill="#FFFFFF" />
+      <path
+        d="M7.4 15.2L8.9 16.7L11.5 13.9"
+        stroke="#FFFFFF"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <rect x="13.2" y="14.5" width="4.4" height="1.8" rx="0.9" fill="#FFFFFF" />
+    </svg>
+  );
+}
+
