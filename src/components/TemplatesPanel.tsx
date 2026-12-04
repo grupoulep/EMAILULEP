@@ -284,6 +284,9 @@ export function TemplatesPanel({
   const visualEditorRef = useRef<HTMLDivElement | null>(null);
   const savedRangeRef = useRef<Range | null>(null);
   const toolbarWrapRef = useRef<HTMLDivElement | null>(null);
+  const lastSyncedTemplateIdRef = useRef<string | null>(null);
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isAutoSavingRef = useRef(false);
 
   // Close dropdowns when clicking outside toolbar
   useEffect(() => {
@@ -307,28 +310,36 @@ export function TemplatesPanel({
     [templates, selectedId],
   );
 
-  // Sync fields when selected template changes
+  // Sync fields ONLY when switching to a different template (prevents cursor reset during auto-save)
   useEffect(() => {
-    setOpenDropdown(null);
     if (selectedId === '__new__') {
-      setName('');
-      setSubject('');
-      setBody('');
-      setMetaOpen(true);
-      if (visualEditorRef.current) {
-        visualEditorRef.current.innerHTML = '';
+      if (lastSyncedTemplateIdRef.current !== '__new__') {
+        lastSyncedTemplateIdRef.current = '__new__';
+        setOpenDropdown(null);
+        setName('');
+        setSubject('');
+        setBody('');
+        setMetaOpen(true);
+        if (visualEditorRef.current) {
+          visualEditorRef.current.innerHTML = '';
+        }
       }
       return;
     }
+
     const found = templates.find((t) => t.id === selectedId);
     if (found) {
-      setName(found.name);
-      setSubject(found.subject);
-      setBody(found.body);
-      if (visualEditorRef.current) {
-        visualEditorRef.current.innerHTML = sanitizeEmailHtml(
-          plainTextToHtml(found.body),
-        );
+      if (lastSyncedTemplateIdRef.current !== found.id) {
+        lastSyncedTemplateIdRef.current = found.id;
+        setOpenDropdown(null);
+        setName(found.name);
+        setSubject(found.subject);
+        setBody(found.body);
+        if (visualEditorRef.current) {
+          visualEditorRef.current.innerHTML = sanitizeEmailHtml(
+            plainTextToHtml(found.body),
+          );
+        }
       }
     } else if (templates.length > 0) {
       setSelectedId(templates[0].id);
@@ -526,11 +537,93 @@ export function TemplatesPanel({
     setViewMode(nextMode);
   };
 
+  const performSave = useCallback(
+    async (silent = false) => {
+      if (!name.trim() || !subject.trim()) return;
+      if (isAutoSavingRef.current) return;
+
+      const latestBody =
+        viewMode === 'editor' && visualEditorRef.current
+          ? visualEditorRef.current.innerHTML
+          : body;
+
+      isAutoSavingRef.current = true;
+      setIsSaving(true);
+      try {
+        if (selectedId === '__new__') {
+          const created = await api.createTemplate({
+            name: name.trim(),
+            subject: subject.trim(),
+            body: latestBody,
+          });
+          lastSyncedTemplateIdRef.current = created.id;
+          setSelectedId(created.id);
+          if (!silent) {
+            onNotify(
+              `Plantilla "${created.name}" (${created.id}) guardada y disponible para envío.`,
+              'success',
+            );
+          }
+        } else {
+          const updated = await api.updateTemplate(selectedId, {
+            name: name.trim(),
+            subject: subject.trim(),
+            body: latestBody,
+          });
+          if (!silent) {
+            onNotify(`Plantilla "${updated.name}" actualizada.`, 'success');
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          onNotify(
+            err instanceof Error
+              ? err.message
+              : 'No se pudo guardar la plantilla.',
+            'error',
+          );
+        }
+      } finally {
+        isAutoSavingRef.current = false;
+        setIsSaving(false);
+      }
+    },
+    [name, subject, body, viewMode, selectedId, onNotify],
+  );
+
+  // Automatic debounced save whenever name, subject, or body changes
+  useEffect(() => {
+    if (!isDirty) return;
+    if (!name.trim() || !subject.trim()) return;
+
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      void performSave(true);
+    }, 900);
+
+    return () => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [isDirty, name, subject, body, performSave]);
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
     if (!name.trim()) {
       setMetaOpen(true);
-      onNotify('Debes asignar un nombre a la plantilla antes de guardarla.', 'error');
+      onNotify(
+        'Debes asignar un nombre a la plantilla antes de guardarla.',
+        'error',
+      );
       return;
     }
     if (!subject.trim()) {
@@ -538,41 +631,7 @@ export function TemplatesPanel({
       onNotify('Escribe el asunto del correo electrónico.', 'error');
       return;
     }
-
-    const latestBody =
-      viewMode === 'editor' && visualEditorRef.current
-        ? visualEditorRef.current.innerHTML
-        : body;
-
-    setIsSaving(true);
-    try {
-      if (selectedId === '__new__') {
-        const created = await api.createTemplate({
-          name: name.trim(),
-          subject: subject.trim(),
-          body: latestBody,
-        });
-        setSelectedId(created.id);
-        onNotify(
-          `Plantilla "${created.name}" (${created.id}) guardada y disponible para envío.`,
-          'success',
-        );
-      } else {
-        const updated = await api.updateTemplate(selectedId, {
-          name: name.trim(),
-          subject: subject.trim(),
-          body: latestBody,
-        });
-        onNotify(`Plantilla "${updated.name}" actualizada.`, 'success');
-      }
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'No se pudo guardar la plantilla.',
-        'error',
-      );
-    } finally {
-      setIsSaving(false);
-    }
+    await performSave(false);
   };
 
   const handleDuplicate = async () => {

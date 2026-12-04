@@ -5,6 +5,7 @@ import { FoldersPanel } from './components/FoldersPanel';
 import {
   GoogleIconGradientDefs,
   I8BrandMail,
+  I8Clock,
   I8Close,
   I8ErrorCircle,
   I8InfoCircle,
@@ -32,6 +33,11 @@ import {
   connectGmailAccount,
   initGmailAuth,
 } from './utils/gmailAuth';
+import {
+  dismissSaveStatus,
+  subscribeSaveStatus,
+  type SaveStatusSnapshot,
+} from './utils/saveStatus';
 
 interface ToastNotification {
   id: number;
@@ -95,6 +101,15 @@ export default function App() {
     string[]
   > | null>(null);
   const [toast, setToast] = useState<ToastNotification | null>(null);
+  const [saveStatus, setSaveStatus] = useState<SaveStatusSnapshot>({
+    state: 'idle',
+    message: '',
+    updatedAt: 0,
+  });
+
+  useEffect(() => {
+    return subscribeSaveStatus(setSaveStatus);
+  }, []);
 
   // Google Gmail client-side session (access token kept strictly in memory)
   const [gmailAccount, setGmailAccount] = useState<GmailAccountInfo | null>(
@@ -447,6 +462,42 @@ export default function App() {
           />
         )}
       </main>
+
+      {/* Small Persistent-Feedback Auto-Save Message */}
+      {saveStatus.state !== 'idle' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-3.5 py-2 rounded-lg bg-white text-[12px] font-medium shadow-md border transition-opacity ${
+            saveStatus.state === 'error'
+              ? 'border-[#DC2626] text-[#DC2626]'
+              : saveStatus.state === 'saved'
+                ? 'border-[#16A34A] text-[#0F172A]'
+                : 'border-[#2563EB] text-[#0F172A]'
+          }`}
+        >
+          {saveStatus.state === 'saving' && (
+            <I8Clock className="h-3.5 w-3.5 shrink-0 animate-spin" />
+          )}
+          {saveStatus.state === 'saved' && (
+            <I8SuccessCircle className="h-3.5 w-3.5 shrink-0" />
+          )}
+          {saveStatus.state === 'error' && (
+            <I8ErrorCircle className="h-3.5 w-3.5 shrink-0" />
+          )}
+          <span className="whitespace-nowrap">{saveStatus.message}</span>
+          {saveStatus.state === 'error' && (
+            <button
+              type="button"
+              onClick={dismissSaveStatus}
+              className="ml-1 hover:opacity-80 shrink-0"
+              aria-label="Cerrar mensaje de guardado"
+            >
+              <I8Close className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
       {toast && (
         <div

@@ -200,6 +200,43 @@ export function FoldersPanel({
     setActionsMenuOpen(false);
   };
 
+  // Automatic debounced save while editing an existing folder
+  useEffect(() => {
+    if (!isEditingFolder || !selectedFolder) return;
+    const trimmedName = editName.trim();
+    if (!trimmedName) return;
+
+    const trimmedDesc = editDescription.trim();
+    const normalizedParent = editParentId || null;
+    const changed =
+      trimmedName !== selectedFolder.name ||
+      trimmedDesc !== selectedFolder.description ||
+      normalizedParent !== selectedFolder.parentId ||
+      editColor !== selectedFolder.accentColor;
+
+    if (!changed) return;
+
+    const timer = setTimeout(() => {
+      void api
+        .updateFolder(selectedFolder.id, {
+          name: trimmedName,
+          description: trimmedDesc,
+          parentId: normalizedParent,
+          accentColor: editColor,
+        })
+        .catch(() => {});
+    }, 800);
+
+    return () => clearTimeout(timer);
+  }, [
+    isEditingFolder,
+    selectedFolder,
+    editName,
+    editDescription,
+    editParentId,
+    editColor,
+  ]);
+
   const handleSaveFolderEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedFolder || !editName.trim()) return;

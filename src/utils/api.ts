@@ -18,36 +18,93 @@ import {
   updateFolderDoc,
   updateTemplateDoc,
 } from './firestoreDb';
+import { trackSave } from './saveStatus';
 
 export const api = {
-  // Users (Persisted in Cloud Firestore)
-  createUser: (payload: Partial<ClientUser>) => createContactDoc(payload),
+  // Users (Persisted in Cloud Firestore with automatic save status feedback)
+  createUser: (payload: Partial<ClientUser>) =>
+    trackSave(() => createContactDoc(payload), {
+      saving: 'Guardando usuario...',
+      saved: 'Usuario guardado',
+      error: 'No se pudo guardar el usuario',
+    }),
   updateUser: (id: string, payload: Partial<ClientUser>) =>
-    updateContactDoc(id, payload),
-  deleteUser: (id: string) => deleteContactDoc(id),
+    trackSave(() => updateContactDoc(id, payload), {
+      saving: 'Guardando cambios...',
+      saved: 'Cambios guardados',
+      error: 'No se pudieron guardar los cambios',
+    }),
+  deleteUser: (id: string) =>
+    trackSave(() => deleteContactDoc(id), {
+      saving: 'Guardando eliminación...',
+      saved: 'Registro eliminado y guardado',
+      error: 'No se pudo eliminar el registro',
+    }),
   bulkImportUsers: (
     rows: Array<Partial<ClientUser>>,
     folderIds: string[] | null,
-  ) => bulkImportContactsDocs(rows, folderIds),
+  ) =>
+    trackSave(() => bulkImportContactsDocs(rows, folderIds), {
+      saving: 'Guardando registros importados...',
+      saved: 'Registros importados y guardados',
+      error: 'No se pudieron guardar los registros importados',
+    }),
   assignUsersToFolder: (
     userIds: string[],
     folderIds: string[],
     mode: 'replace' | 'add' = 'replace',
-  ) => assignContactsToFoldersDocs(userIds, folderIds, mode),
-  bulkDeleteUsers: (userIds: string[]) => bulkDeleteContactsDocs(userIds),
+  ) =>
+    trackSave(() => assignContactsToFoldersDocs(userIds, folderIds, mode), {
+      saving: 'Guardando asignación de carpetas...',
+      saved: 'Carpetas guardadas',
+      error: 'No se pudo guardar la asignación de carpetas',
+    }),
+  bulkDeleteUsers: (userIds: string[]) =>
+    trackSave(() => bulkDeleteContactsDocs(userIds), {
+      saving: 'Eliminando registros...',
+      saved: 'Cambios guardados',
+      error: 'No se pudieron eliminar los registros',
+    }),
 
   // Folders (Persisted in Cloud Firestore)
-  createFolder: (payload: Partial<Folder>) => createFolderDoc(payload),
+  createFolder: (payload: Partial<Folder>) =>
+    trackSave(() => createFolderDoc(payload), {
+      saving: 'Guardando carpeta...',
+      saved: 'Carpeta guardada',
+      error: 'No se pudo guardar la carpeta',
+    }),
   updateFolder: (id: string, payload: Partial<Folder>) =>
-    updateFolderDoc(id, payload),
-  deleteFolder: (id: string) => deleteFolderDoc(id),
+    trackSave(() => updateFolderDoc(id, payload), {
+      saving: 'Guardando carpeta...',
+      saved: 'Carpeta guardada',
+      error: 'No se pudo guardar la carpeta',
+    }),
+  deleteFolder: (id: string) =>
+    trackSave(() => deleteFolderDoc(id), {
+      saving: 'Eliminando carpeta...',
+      saved: 'Carpeta eliminada y guardada',
+      error: 'No se pudo eliminar la carpeta',
+    }),
 
   // Templates (Persisted in Cloud Firestore)
   createTemplate: (payload: Partial<EmailTemplate>) =>
-    createTemplateDoc(payload),
+    trackSave(() => createTemplateDoc(payload), {
+      saving: 'Guardando plantilla...',
+      saved: 'Plantilla guardada',
+      error: 'No se pudo guardar la plantilla',
+    }),
   updateTemplate: (id: string, payload: Partial<EmailTemplate>) =>
-    updateTemplateDoc(id, payload),
-  deleteTemplate: (id: string) => deleteTemplateDoc(id),
+    trackSave(() => updateTemplateDoc(id, payload), {
+      saving: 'Guardando plantilla...',
+      saved: 'Plantilla guardada',
+      error: 'No se pudo guardar la plantilla',
+    }),
+  deleteTemplate: (id: string) =>
+    trackSave(() => deleteTemplateDoc(id), {
+      saving: 'Eliminando plantilla...',
+      saved: 'Plantilla eliminada',
+      error: 'No se pudo eliminar la plantilla',
+    }),
 
   // Dispatch Engine (100% browser-native Gmail API dispatch — works on GitHub Pages & locally)
   startDispatch: async (

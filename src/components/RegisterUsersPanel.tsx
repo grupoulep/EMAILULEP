@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   I8AlertCircle,
   I8Check,
@@ -9,6 +9,7 @@ import {
   I8FolderAdd,
   I8FolderInput,
   I8Plus,
+  I8Save,
   I8Search,
   I8Trash,
   I8Upload,
@@ -20,6 +21,7 @@ import {
   exportUsersToExcel,
   parseUsersFromExcel,
 } from '../utils/excel';
+import { reportSaveSuccess } from '../utils/saveStatus';
 import { MultiFolderSelect } from './MultiFolderSelect';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -261,9 +263,55 @@ export function RegisterUsersPanel({
   const [draftRow, setDraftRow] = useState(() =>
     createEmptyDraft(defaultInitialFolders),
   );
+  const [draftUserId, setDraftUserId] = useState<string | null>(null);
   const [isSavingDraft, setIsSavingDraft] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cellAutoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSavedCellRef = useRef<{
+    userId: string;
+    field: EditableField;
+    value: string;
+  } | null>(null);
+  const draftAutoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftCreatePromiseRef = useRef<Promise<ClientUser> | null>(null);
+  const lastSavedDraftPayloadRef = useRef<string>('');
+  const draftUserIdRef = useRef<string | null>(null);
+  const draftRowRef = useRef(draftRow);
+  const folderFilterRef = useRef(folderFilter);
+
+  useEffect(() => {
+    draftUserIdRef.current = draftUserId;
+  }, [draftUserId]);
+
+  useEffect(() => {
+    draftRowRef.current = draftRow;
+  }, [draftRow]);
+
+  useEffect(() => {
+    folderFilterRef.current = folderFilter;
+  }, [folderFilter]);
+
+  const draftHasContent = useMemo(
+    () =>
+      Boolean(
+        draftRow.fullName.trim() ||
+          draftRow.email.trim() ||
+          draftRow.company.trim() ||
+          draftRow.phone.trim() ||
+          draftRow.role.trim() ||
+          draftRow.department.trim() ||
+          draftRow.city.trim() ||
+          draftRow.country.trim() ||
+          draftRow.address.trim() ||
+          draftRow.documentId.trim() ||
+          draftRow.customField1.trim() ||
+          draftRow.customField2.trim() ||
+          draftRow.customField3.trim() ||
+          draftRow.notes.trim(),
+      ),
+    [draftRow],
+  );
 
   useEffect(() => {
     if (highlightMissingCells && Object.keys(highlightMissingCells).length > 0) {
@@ -311,6 +359,7 @@ export function RegisterUsersPanel({
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return users.filter((u) => {
+      if (draftUserId && u.id === draftUserId) return false;
       if (onlyMissingFilter && activeMissingMap && !activeMissingMap[u.id]) {
         return false;
       }
@@ -344,7 +393,15 @@ export function RegisterUsersPanel({
         folderNames.includes(q)
       );
     });
-  }, [users, search, folderFilter, folderMap, onlyMissingFilter, activeMissingMap]);
+  }, [
+    users,
+    draftUserId,
+    search,
+    folderFilter,
+    folderMap,
+    onlyMissingFilter,
+    activeMissingMap,
+  ]);
 
   const validEmailCount = useMemo(
     () => filteredUsers.filter((u) => EMAIL_REGEX.test(u.email.trim())).length,
@@ -374,28 +431,97 @@ export function RegisterUsersPanel({
   };
 
   const startEditing = (user: ClientUser, field: EditableField) => {
+    if (cellAutoSaveTimerRef.current) {
+      clearTimeout(cellAutoSaveTimerRef.current);
+      cellAutoSaveTimerRef.current = null;
+    }
+    const initialVal = String(user[field] ?? '');
     setEditingCell({ userId: user.id, field });
-    setEditValue(String(user[field] ?? ''));
+    setEditValue(initialVal);
+    lastSavedCellRef.current = {
+      userId: user.id,
+      field,
+      value: initialVal,
+    };
   };
+
+  const persistCellValue = useCallback(
+    async (userId: string, field: EditableField, nextVal: string) => {
+      if (
+        lastSavedCellRef.current &&
+        lastSavedCellRef.current.userId === userId &&
+        lastSavedCellRef.current.field === field &&
+        lastSavedCellRef.current.value === nextVal
+      ) {
+        return false;
+      }
+
+      try {
+        await api.updateUser(userId, {
+          [field]: nextVal,
+        } as Partial<ClientUser>);
+        lastSavedCellRef.current = { userId, field, value: nextVal };
+        return true;
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? err.message : 'No se pudo actualizar la celda.',
+          'error',
+        );
+        return false;
+      }
+    },
+    [onNotify],
+  );
+
+  // Automatic debounced save while typing in an active cell
+  useEffect(() => {
+    if (!editingCell) return;
+    if (
+      lastSavedCellRef.current &&
+      lastSavedCellRef.current.userId === editingCell.userId &&
+      lastSavedCellRef.current.field === editingCell.field &&
+      lastSavedCellRef.current.value === editValue
+    ) {
+      return;
+    }
+
+    if (cellAutoSaveTimerRef.current) {
+      clearTimeout(cellAutoSaveTimerRef.current);
+    }
+    cellAutoSaveTimerRef.current = setTimeout(() => {
+      cellAutoSaveTimerRef.current = null;
+      void persistCellValue(editingCell.userId, editingCell.field, editValue);
+    }, 650);
+
+    return () => {
+      if (cellAutoSaveTimerRef.current) {
+        clearTimeout(cellAutoSaveTimerRef.current);
+        cellAutoSaveTimerRef.current = null;
+      }
+    };
+  }, [editingCell, editValue, persistCellValue]);
 
   const commitEdit = async (
     user: ClientUser,
     field: EditableField,
     nextVal: string,
   ) => {
+    if (cellAutoSaveTimerRef.current) {
+      clearTimeout(cellAutoSaveTimerRef.current);
+      cellAutoSaveTimerRef.current = null;
+    }
     setEditingCell(null);
+    if (
+      lastSavedCellRef.current &&
+      lastSavedCellRef.current.userId === user.id &&
+      lastSavedCellRef.current.field === field &&
+      lastSavedCellRef.current.value === nextVal
+    ) {
+      return;
+    }
     if (nextVal === user[field]) return;
 
-    try {
-      await api.updateUser(user.id, {
-        [field]: nextVal,
-      } as Partial<ClientUser>);
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'No se pudo actualizar la celda.',
-        'error',
-      );
-    }
+    await persistCellValue(user.id, field, nextVal);
   };
 
   const commitUserFolders = async (user: ClientUser, nextFolderIds: string[]) => {
@@ -411,6 +537,120 @@ export function RegisterUsersPanel({
     }
   };
 
+  const buildDraftPayload = useCallback(
+    (row: ReturnType<typeof createEmptyDraft>, currentFilter: string) => {
+      const resolvedFolders =
+        row.folderIds.length > 0
+          ? row.folderIds
+          : currentFilter !== 'all' && currentFilter !== 'unassigned'
+            ? [currentFilter]
+            : [];
+      return {
+        ...row,
+        folderIds: resolvedFolders,
+      };
+    },
+    [],
+  );
+
+  // Persist the quick-entry row to Firestore (create once, then update) without resetting focus
+  const persistDraftRow = useCallback(
+    async (
+      row: ReturnType<typeof createEmptyDraft>,
+      currentFilter: string,
+    ): Promise<string | null> => {
+      const payload = buildDraftPayload(row, currentFilter);
+      const serialized = JSON.stringify(payload);
+      const existingId = draftUserIdRef.current;
+
+      if (existingId && serialized === lastSavedDraftPayloadRef.current) {
+        return existingId;
+      }
+
+      if (existingId) {
+        await api.updateUser(existingId, payload);
+        lastSavedDraftPayloadRef.current = serialized;
+        return existingId;
+      }
+
+      if (draftCreatePromiseRef.current) {
+        const created = await draftCreatePromiseRef.current;
+        draftUserIdRef.current = created.id;
+        setDraftUserId(created.id);
+        await api.updateUser(created.id, payload);
+        lastSavedDraftPayloadRef.current = serialized;
+        return created.id;
+      }
+
+      const createPromise = api.createUser(payload);
+      draftCreatePromiseRef.current = createPromise;
+      try {
+        const created = await createPromise;
+        draftUserIdRef.current = created.id;
+        setDraftUserId(created.id);
+        lastSavedDraftPayloadRef.current = serialized;
+        return created.id;
+      } finally {
+        draftCreatePromiseRef.current = null;
+      }
+    },
+    [buildDraftPayload],
+  );
+
+  // Automatic debounced save for the new-user quick-entry row
+  useEffect(() => {
+    if (!draftHasContent) return;
+    const serialized = JSON.stringify(
+      buildDraftPayload(draftRow, folderFilter),
+    );
+    if (draftUserId && serialized === lastSavedDraftPayloadRef.current) {
+      return;
+    }
+
+    if (draftAutoSaveTimerRef.current) {
+      clearTimeout(draftAutoSaveTimerRef.current);
+    }
+    draftAutoSaveTimerRef.current = setTimeout(() => {
+      draftAutoSaveTimerRef.current = null;
+      void persistDraftRow(draftRowRef.current, folderFilterRef.current).catch(
+        () => {},
+      );
+    }, 850);
+
+    return () => {
+      if (draftAutoSaveTimerRef.current) {
+        clearTimeout(draftAutoSaveTimerRef.current);
+        draftAutoSaveTimerRef.current = null;
+      }
+    };
+  }, [draftRow, draftHasContent, draftUserId, folderFilter, buildDraftPayload, persistDraftRow]);
+
+  // Ensure any typed draft is flushed if user leaves the section before 850ms
+  useEffect(() => {
+    return () => {
+      const row = draftRowRef.current;
+      const hasAny = Boolean(
+        row.fullName.trim() ||
+          row.email.trim() ||
+          row.company.trim() ||
+          row.phone.trim() ||
+          row.role.trim() ||
+          row.department.trim() ||
+          row.city.trim() ||
+          row.country.trim() ||
+          row.address.trim() ||
+          row.documentId.trim() ||
+          row.customField1.trim() ||
+          row.customField2.trim() ||
+          row.customField3.trim() ||
+          row.notes.trim(),
+      );
+      if (hasAny) {
+        void persistDraftRow(row, folderFilterRef.current).catch(() => {});
+      }
+    };
+  }, [persistDraftRow]);
+
   const handleAddBlankRow = async () => {
     try {
       const defaultFolders =
@@ -420,7 +660,12 @@ export function RegisterUsersPanel({
       const created = await api.createUser(createEmptyDraft(defaultFolders));
       setEditingCell({ userId: created.id, field: 'fullName' });
       setEditValue('');
-      onNotify('Nueva fila creada. Edita las celdas directamente.', 'info');
+      lastSavedCellRef.current = {
+        userId: created.id,
+        field: 'fullName',
+        value: '',
+      };
+      onNotify('Nueva fila creada. Cada celda se guarda automáticamente.', 'info');
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : 'Error al crear fila.',
@@ -430,19 +675,21 @@ export function RegisterUsersPanel({
   };
 
   const handleSaveDraftRow = async () => {
-    if (!draftRow.fullName.trim() && !draftRow.email.trim()) return;
+    if (!draftHasContent) return;
+    if (draftAutoSaveTimerRef.current) {
+      clearTimeout(draftAutoSaveTimerRef.current);
+      draftAutoSaveTimerRef.current = null;
+    }
     setIsSavingDraft(true);
     try {
-      const resolvedFolders =
-        draftRow.folderIds.length > 0
-          ? draftRow.folderIds
-          : folderFilter !== 'all' && folderFilter !== 'unassigned'
-            ? [folderFilter]
-            : [];
-      await api.createUser({
-        ...draftRow,
-        folderIds: resolvedFolders,
-      });
+      const payload = buildDraftPayload(draftRow, folderFilter);
+      const savedId = await persistDraftRow(draftRow, folderFilter);
+      if (savedId) {
+        reportSaveSuccess('Usuario guardado correctamente');
+      }
+      draftUserIdRef.current = null;
+      setDraftUserId(null);
+      lastSavedDraftPayloadRef.current = '';
       setDraftRow(
         createEmptyDraft(
           folderFilter !== 'all' && folderFilter !== 'unassigned'
@@ -451,9 +698,9 @@ export function RegisterUsersPanel({
         ),
       );
       onNotify(
-        resolvedFolders.length > 1
-          ? `Personal registrado en ${resolvedFolders.length} carpetas.`
-          : 'Personal registrado correctamente.',
+        payload.folderIds.length > 1
+          ? `Personal guardado en ${payload.folderIds.length} carpetas.`
+          : 'Personal guardado correctamente.',
         'success',
       );
     } catch (err) {
@@ -463,6 +710,29 @@ export function RegisterUsersPanel({
       );
     } finally {
       setIsSavingDraft(false);
+    }
+  };
+
+  const handleSaveAllNow = async () => {
+    let savedSomething = false;
+    if (editingCell) {
+      const activeUser = users.find((u) => u.id === editingCell.userId);
+      if (activeUser) {
+        const didSave = await persistCellValue(
+          activeUser.id,
+          editingCell.field,
+          editValue,
+        );
+        setEditingCell(null);
+        if (didSave) savedSomething = true;
+      }
+    }
+    if (draftHasContent) {
+      await handleSaveDraftRow();
+      savedSomething = true;
+    }
+    if (!savedSomething) {
+      reportSaveSuccess('Todos los cambios están guardados');
     }
   };
 
@@ -715,6 +985,16 @@ export function RegisterUsersPanel({
 
           <button
             type="button"
+            disabled={isSavingDraft}
+            onClick={() => void handleSaveAllNow()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-[13px] font-medium text-[#0F172A] bg-white border border-[#0F172A] rounded-lg hover:shadow-sm disabled:opacity-50 transition-all whitespace-nowrap shrink-0"
+          >
+            <I8Save className="h-4 w-4" />
+            {isSavingDraft ? 'Guardando...' : 'Guardar'}
+          </button>
+
+          <button
+            type="button"
             onClick={handleAddBlankRow}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-medium text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0"
           >
@@ -936,7 +1216,7 @@ export function RegisterUsersPanel({
           </div>
         ) : (
           <div className="text-[12px] text-[#64748B]">
-            Haz clic en cualquier celda para editar · Enter guarda al instante
+            Guardado automático activo · También puedes pulsar Guardar en cualquier momento
           </div>
         )}
       </div>
@@ -1183,11 +1463,20 @@ export function RegisterUsersPanel({
 
             {/* Direct Excel-style Quick Entry Row (All 16 columns) */}
             <tr className="bg-white border-t-2 border-[#CBD5E1] border-b border-[#E2E8F0]">
-              <td className="px-3 py-2 border-r border-[#E2E8F0] text-center bg-white">
-                <I8Plus className="h-4 w-4 mx-auto" />
-              </td>
-              <td className="px-2 py-2 border-r border-[#E2E8F0] text-center font-mono text-[11px] text-[#64748B] tabular-nums bg-white">
-                +
+              <td
+                colSpan={2}
+                className="sticky left-0 z-10 px-2 py-1 border-r border-[#CBD5E1] text-center bg-white"
+              >
+                <button
+                  type="button"
+                  disabled={isSavingDraft || !draftHasContent}
+                  onClick={() => void handleSaveDraftRow()}
+                  title="Guardar nuevo usuario"
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1 text-[11px] font-semibold text-white bg-[#0F172A] rounded-md hover:bg-[#1E293B] disabled:opacity-35 transition-colors whitespace-nowrap"
+                >
+                  <I8Save className="h-3.5 w-3.5 shrink-0" />
+                  <span>Guardar</span>
+                </button>
               </td>
               {LEAD_COLUMNS.map((col) => (
                 <td
@@ -1255,25 +1544,23 @@ export function RegisterUsersPanel({
                   className="w-full h-[38px] px-3 text-[13px] bg-white text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-2 focus:-outline-offset-2 focus:outline-[#0F172A]"
                 />
               </td>
-              <td className="px-2 py-0 text-center bg-white">
+              <td className="px-2 py-1 text-center bg-white">
                 <button
                   type="button"
-                  disabled={
-                    isSavingDraft ||
-                    (!draftRow.fullName.trim() && !draftRow.email.trim())
-                  }
-                  onClick={handleSaveDraftRow}
-                  title="Guardar fila"
-                  className="p-1.5 rounded bg-white border border-transparent hover:border-[#0F172A] disabled:opacity-30"
+                  disabled={isSavingDraft || !draftHasContent}
+                  onClick={() => void handleSaveDraftRow()}
+                  title="Guardar usuario"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#0F172A] rounded-md hover:bg-[#1E293B] disabled:opacity-35 whitespace-nowrap"
                 >
-                  <I8Check className="h-4 w-4" />
+                  <I8Save className="h-3.5 w-3.5" />
+                  Guardar
                 </button>
               </td>
             </tr>
           </tbody>
         </table>
 
-        {filteredUsers.length === 0 && (
+        {filteredUsers.length === 0 && !draftUserId && (
           <div className="py-12 px-6 text-center text-[#64748B] bg-white">
             <p className="text-[14px] font-medium text-[#0F172A]">
               No hay cuentas que coincidan con el filtro actual.
@@ -1283,6 +1570,38 @@ export function RegisterUsersPanel({
             </p>
           </div>
         )}
+      </div>
+
+      {/* Persistent Bottom Save Action Bar */}
+      <div className="px-6 py-2.5 bg-white border-t border-[#CBD5E1] flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="text-[12px] text-[#475569]">
+          {draftHasContent ? (
+            <span className="font-medium text-[#0F172A]">
+              {draftUserId
+                ? 'Nuevo usuario autoguardado — pulsa Guardar usuario para finalizar y capturar otro.'
+                : 'Nuevo usuario en captura — se guardará automáticamente o al pulsar Guardar usuario.'}
+            </span>
+          ) : (
+            <span>
+              Los cambios en cualquier celda se guardan automáticamente.
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={isSavingDraft || (!draftHasContent && !editingCell)}
+            onClick={() => void handleSaveAllNow()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12px] font-medium text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+          >
+            <I8Save className="h-3.5 w-3.5" />
+            {isSavingDraft
+              ? 'Guardando...'
+              : draftHasContent
+                ? 'Guardar usuario'
+                : 'Guardar cambios'}
+          </button>
+        </div>
       </div>
     </div>
   );
