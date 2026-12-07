@@ -3,10 +3,12 @@ import type {
   AuditLogEntry,
   ClientUser,
   DispatchJob,
+  EmailSignature,
   EmailTemplate,
   Folder,
   QueueState,
 } from '../types';
+import { appendSignatureToEmailBody } from './signatureHtml';
 import {
   resolveTemplateText,
   validateCampaignRecipients,
@@ -392,10 +394,15 @@ class ClientDispatchEngine {
     index: number,
     attempt: number,
     folders: Array<{ id: string; name: string }>,
+    signature?: EmailSignature | null,
   ): DispatchJob {
     const assignedNames = user.folderIds
       .map((fid) => folders.find((f) => f.id === fid)?.name)
       .filter((n): n is string => Boolean(n));
+    const fullBodyTemplate = appendSignatureToEmailBody(
+      template.body,
+      signature?.body ?? null,
+    );
     return {
       id: `JOB-${Date.now().toString().slice(-5)}-${index}-${attempt}`,
       campaignId,
@@ -407,8 +414,9 @@ class ClientDispatchEngine {
         assignedNames.length > 0 ? assignedNames.join(', ') : 'Sin carpeta',
       templateId: template.id,
       templateName: template.name,
+      signatureId: signature?.id ?? null,
       resolvedSubject: resolveTemplateText(template.subject, user, false),
-      resolvedBody: resolveTemplateText(template.body, user, false),
+      resolvedBody: resolveTemplateText(fullBodyTemplate, user, false),
       status: 'pendiente',
       attempt,
       scheduledAt: null,
@@ -429,6 +437,7 @@ class ClientDispatchEngine {
     users: ClientUser[];
     folders: Folder[];
     template: EmailTemplate | null;
+    signature?: EmailSignature | null;
   }): { campaignId: string; totalQueued: number } {
     this.setSessionAuth(params.accessToken, params.senderEmail);
     if (!this.activeAccessToken) {
@@ -437,7 +446,7 @@ class ClientDispatchEngine {
       );
     }
 
-    const { template, users, folders } = params;
+    const { template, users, folders, signature = null } = params;
     if (!template) {
       throw new Error('La plantilla seleccionada no existe.');
     }
@@ -464,9 +473,13 @@ class ClientDispatchEngine {
       );
     }
 
+    const combinedBodyForValidation = appendSignatureToEmailBody(
+      template.body,
+      signature?.body ?? null,
+    );
     const validation = validateCampaignRecipients(
       recipients,
-      template,
+      { subject: template.subject, body: combinedBodyForValidation },
       folders,
       users,
     );
@@ -492,7 +505,15 @@ class ClientDispatchEngine {
     const campaignId = `CMP-${Date.now().toString().slice(-6)}`;
     const now = new Date().toISOString();
     const newJobs = recipients.map((user, idx) =>
-      this.createJobFromUser(user, template, campaignId, idx + 1, 1, folders),
+      this.createJobFromUser(
+        user,
+        template,
+        campaignId,
+        idx + 1,
+        1,
+        folders,
+        signature,
+      ),
     );
 
     this.clearTimer();
@@ -524,6 +545,7 @@ class ClientDispatchEngine {
       users?: ClientUser[];
       folders?: Folder[];
       templates?: EmailTemplate[];
+      signatures?: EmailSignature[];
     },
   ): { retriedCount: number } {
     this.setSessionAuth(accessToken, senderEmail);
@@ -536,6 +558,7 @@ class ClientDispatchEngine {
     const usersPool = latestData?.users ?? [];
     const foldersPool = latestData?.folders ?? [];
     const templatesPool = latestData?.templates ?? [];
+    const signaturesPool = latestData?.signatures ?? [];
 
     const targetJobs = this.queue.jobs.filter((job) => {
       if (jobIds && jobIds.length > 0) {
@@ -551,6 +574,9 @@ class ClientDispatchEngine {
     for (const job of targetJobs) {
       const latestUser = usersPool.find((u) => u.id === job.recipientId);
       const latestTemplate = templatesPool.find((t) => t.id === job.templateId);
+      const latestSignature = job.signatureId
+        ? signaturesPool.find((s) => s.id === job.signatureId) ?? null
+        : null;
       if (latestUser) {
         job.recipientName = latestUser.fullName;
         job.recipientEmail = latestUser.email;
@@ -566,8 +592,12 @@ class ClientDispatchEngine {
             latestUser,
             false,
           );
-          job.resolvedBody = resolveTemplateText(
+          const combinedBody = appendSignatureToEmailBody(
             latestTemplate.body,
+            latestSignature?.body ?? null,
+          );
+          job.resolvedBody = resolveTemplateText(
+            combinedBody,
             latestUser,
             false,
           );

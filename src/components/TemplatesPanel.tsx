@@ -62,7 +62,12 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { ClientUser, EmailTemplate, GmailAccountInfo } from '../types';
+import type {
+  ClientUser,
+  EmailSignature,
+  EmailTemplate,
+  GmailAccountInfo,
+} from '../types';
 import { api } from '../utils/api';
 import {
   buildImageHtml,
@@ -71,6 +76,10 @@ import {
   type ImageAlignment,
   type ImageRadius,
 } from '../utils/emailObjects';
+import {
+  appendSignatureToEmailBody,
+  getActiveSignature,
+} from '../utils/signatureHtml';
 import {
   resolveTemplateText,
   TEMPLATE_VARIABLES,
@@ -311,15 +320,19 @@ function getInitials(label: string): string {
 
 interface TemplatesPanelProps {
   templates: EmailTemplate[];
+  signatures?: EmailSignature[];
   users: ClientUser[];
   senderAccount?: GmailAccountInfo | null;
+  onGoToSignatures?: () => void;
   onNotify: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
 export function TemplatesPanel({
   templates,
+  signatures = [],
   users,
   senderAccount = null,
+  onGoToSignatures,
   onNotify,
 }: TemplatesPanelProps) {
   const [selectedId, setSelectedId] = useState<string | '__new__'>(
@@ -453,14 +466,50 @@ export function TemplatesPanel({
     [users, previewUserId],
   );
 
+  const activeSignature = useMemo(
+    () => getActiveSignature(signatures),
+    [signatures],
+  );
+
+  const bodyWithSignature = useMemo(
+    () => appendSignatureToEmailBody(body, activeSignature?.body ?? null),
+    [body, activeSignature],
+  );
+
   const previewDoc = useMemo(
-    () => buildEmailPreviewDoc(body, sampleUser, false),
-    [body, sampleUser],
+    () => buildEmailPreviewDoc(bodyWithSignature, sampleUser, false),
+    [bodyWithSignature, sampleUser],
   );
 
   const gmailPreviewDoc = useMemo(
-    () => buildEmailPreviewDoc(body, sampleUser, true),
-    [body, sampleUser],
+    () => buildEmailPreviewDoc(bodyWithSignature, sampleUser, true),
+    [bodyWithSignature, sampleUser],
+  );
+
+  const handleSelectActiveSignature = useCallback(
+    async (value: string) => {
+      const targetId = value === '__none__' ? null : value;
+      try {
+        await api.setActiveSignature(targetId);
+        if (targetId === null) {
+          onNotify('Los correos se mostrarán y enviarán sin firma.', 'info');
+        } else {
+          const picked = signatures.find((s) => s.id === targetId);
+          onNotify(
+            `Firma activa actualizada: "${picked?.name ?? 'Firma'}".`,
+            'success',
+          );
+        }
+      } catch (err) {
+        onNotify(
+          err instanceof Error
+            ? err.message
+            : 'No se pudo cambiar la firma activa.',
+          'error',
+        );
+      }
+    },
+    [signatures, onNotify],
   );
 
   const previewMeta = useMemo(() => {
@@ -2375,7 +2424,7 @@ export function TemplatesPanel({
                         aria-label="Seleccionar destinatario para vista previa"
                         value={previewUserId}
                         onChange={(e) => setPreviewUserId(e.target.value)}
-                        className="h-8 max-w-[280px] px-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
+                        className="h-8 max-w-[240px] px-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
                       >
                         {users.map((u) => (
                           <option key={u.id} value={u.id}>
@@ -2388,6 +2437,38 @@ export function TemplatesPanel({
                         Destinatario de prueba (destinatario@ejemplo.com)
                       </span>
                     )}
+
+                    <span className="hidden sm:inline-block h-4 w-px bg-[#E2E8F0]" />
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[12px] font-semibold text-[#0F172A] whitespace-nowrap">
+                        Firma:
+                      </span>
+                      <select
+                        aria-label="Seleccionar firma para los correos"
+                        value={activeSignature?.id ?? '__none__'}
+                        onChange={(e) =>
+                          void handleSelectActiveSignature(e.target.value)
+                        }
+                        className="h-8 max-w-[210px] px-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
+                      >
+                        <option value="__none__">Sin firma</option>
+                        {signatures.map((sig) => (
+                          <option key={sig.id} value={sig.id}>
+                            {sig.name}
+                          </option>
+                        ))}
+                      </select>
+                      {onGoToSignatures && (
+                        <button
+                          type="button"
+                          onClick={onGoToSignatures}
+                          className="h-8 px-2 text-[11px] font-medium text-[#1D4ED8] hover:underline whitespace-nowrap"
+                        >
+                          Gestionar
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-2">

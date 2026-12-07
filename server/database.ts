@@ -26,6 +26,7 @@ function createEmptyState(): AppDatabaseState {
     folders: [],
     users: [],
     templates: [],
+    signatures: [],
     queue: createInitialQueue(),
     auditLogs: [],
   };

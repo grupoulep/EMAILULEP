@@ -1,5 +1,6 @@
 import type {
   ClientUser,
+  EmailSignature,
   EmailTemplate,
   Folder,
   SurveyFieldKey,
@@ -14,19 +15,24 @@ import {
   bulkImportContactsDocs,
   createContactDoc,
   createFolderDoc,
+  createSignatureDoc,
   createSurveyDoc,
   createTemplateDoc,
   deleteContactDoc,
   deleteFolderDoc,
+  deleteSignatureDoc,
   deleteSurveyDoc,
   deleteTemplateDoc,
   getCachedWorkspaceData,
+  setActiveSignatureDoc,
   updateContactDoc,
   updateFolderDoc,
+  updateSignatureDoc,
   updateSurveyDoc,
   updateTemplateDoc,
 } from './firestoreDb';
 import { trackSave } from './saveStatus';
+import { getActiveSignature } from './signatureHtml';
 
 export const api = {
   // Users (Persisted in Cloud Firestore with automatic save status feedback)
@@ -114,6 +120,34 @@ export const api = {
       error: 'No se pudo eliminar la plantilla',
     }),
 
+  // Signatures (Firmas de correo — persisted in Cloud Firestore)
+  createSignature: (payload: Partial<EmailSignature>) =>
+    trackSave(() => createSignatureDoc(payload), {
+      saving: 'Guardando firma...',
+      saved: 'Firma guardada',
+      error: 'No se pudo guardar la firma',
+    }),
+  updateSignature: (id: string, payload: Partial<EmailSignature>) =>
+    trackSave(() => updateSignatureDoc(id, payload), {
+      saving: 'Guardando firma...',
+      saved: 'Firma guardada',
+      error: 'No se pudo guardar la firma',
+    }),
+  setActiveSignature: (signatureId: string | null) =>
+    trackSave(() => setActiveSignatureDoc(signatureId), {
+      saving: 'Actualizando firma en correos...',
+      saved: signatureId
+        ? 'Firma activa actualizada'
+        : 'Correos configurados sin firma',
+      error: 'No se pudo actualizar la firma activa',
+    }),
+  deleteSignature: (id: string) =>
+    trackSave(() => deleteSignatureDoc(id), {
+      saving: 'Eliminando firma...',
+      saved: 'Firma eliminada',
+      error: 'No se pudo eliminar la firma',
+    }),
+
   // Surveys (Encuesta unique registration links)
   createSurvey: (payload: {
     title: string;
@@ -160,6 +194,7 @@ export const api = {
       userIds: string[];
       folderIds: string[];
       templateId: string;
+      signatureId?: string | null;
       includeSubfolders?: boolean;
       senderEmail?: string | null;
     },
@@ -168,12 +203,19 @@ export const api = {
     const cached = getCachedWorkspaceData();
     const template =
       cached.templates.find((t) => t.id === payload.templateId) ?? null;
+    const signature =
+      payload.signatureId === undefined
+        ? getActiveSignature(cached.signatures)
+        : payload.signatureId
+          ? cached.signatures.find((s) => s.id === payload.signatureId) ?? null
+          : null;
     return clientDispatchEngine.startCampaign({
       ...payload,
       accessToken,
       users: cached.users,
       folders: cached.folders,
       template,
+      signature,
     });
   },
   retryJobs: async (
@@ -186,6 +228,7 @@ export const api = {
       users: cached.users,
       folders: cached.folders,
       templates: cached.templates,
+      signatures: cached.signatures,
     });
   },
   pauseDispatch: async (): Promise<{ ok: boolean }> => {

@@ -15,6 +15,7 @@ import { PublicSurveyView } from './components/PublicSurveyView';
 import { RegisterUsersPanel } from './components/RegisterUsersPanel';
 import { SendPanel } from './components/SendPanel';
 import { Sidebar } from './components/Sidebar';
+import { SignaturesPanel } from './components/SignaturesPanel';
 import { SurveyPanel } from './components/SurveyPanel';
 import { TemplatesPanel } from './components/TemplatesPanel';
 import type {
@@ -40,6 +41,7 @@ import {
   subscribeSaveStatus,
   type SaveStatusSnapshot,
 } from './utils/saveStatus';
+import { getActiveSignature } from './utils/signatureHtml';
 import { getPublicSurveyTokenFromLocation } from './utils/surveyFields';
 
 interface ToastNotification {
@@ -384,6 +386,16 @@ function MainWorkspace() {
     workspaceData.auditLogs,
     sessionAuditLogs,
   );
+  const activeSignature = getActiveSignature(workspaceData.signatures);
+  const senderAccount: GmailAccountInfo | null =
+    gmailAccount ??
+    (authUser
+      ? {
+          email: authUser.email ?? '',
+          displayName: authUser.displayName,
+          photoURL: authUser.photoURL,
+        }
+      : null);
 
   return (
     <div className="min-h-screen h-screen flex bg-white text-[#0F172A] overflow-hidden">
@@ -408,6 +420,8 @@ function MainWorkspace() {
         }
         folderCount={workspaceData.folders.length}
         templateCount={workspaceData.templates.length}
+        signatureCount={workspaceData.signatures.length}
+        hasActiveSignature={Boolean(activeSignature)}
         queue={queueState}
         gmailAccount={gmailAccount}
         mobileOpen={mobileMenuOpen}
@@ -458,17 +472,19 @@ function MainWorkspace() {
         {activeSection === 'plantillas' && (
           <TemplatesPanel
             templates={workspaceData.templates}
+            signatures={workspaceData.signatures}
             users={workspaceData.users}
-            senderAccount={
-              gmailAccount ??
-              (authUser
-                ? {
-                    email: authUser.email ?? '',
-                    displayName: authUser.displayName,
-                    photoURL: authUser.photoURL,
-                  }
-                : null)
-            }
+            senderAccount={senderAccount}
+            onGoToSignatures={() => setActiveSection('firmas')}
+            onNotify={notify}
+          />
+        )}
+
+        {activeSection === 'firmas' && (
+          <SignaturesPanel
+            signatures={workspaceData.signatures}
+            users={workspaceData.users}
+            senderAccount={senderAccount}
             onNotify={notify}
           />
         )}
@@ -478,11 +494,13 @@ function MainWorkspace() {
             users={workspaceData.users}
             folders={workspaceData.folders}
             templates={workspaceData.templates}
+            signatures={workspaceData.signatures}
             queue={queueState}
             auditLogs={mergedAuditLogs}
             preselectedFolderId={sendFolderPreselect}
             onClearPreselectedFolder={() => setSendFolderPreselect(null)}
             onGoToTemplates={() => setActiveSection('plantillas')}
+            onGoToSignatures={() => setActiveSection('firmas')}
             onGoToConnection={() => setActiveSection('conexion')}
             onFixMissingFields={(missingMap) => {
               setSheetFolderFilter('all');

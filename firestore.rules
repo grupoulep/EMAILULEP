@@ -218,6 +218,23 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSignature(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'body', 'isDefault', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'body', 'isDefault', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.body is string && data.body.size() <= 750000
+        && data.isDefault is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidAuditChecks(checks) {
       return checks is map
         && checks.keys().hasAll([
@@ -420,6 +437,33 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'subject', 'body', 'updatedAt']);
       allow delete: if isVerified() && isValidId(templateId) && isOwner(existing().ownerId);
+    }
+
+    match /signatures/{signatureId} {
+      allow get: if isSignedIn() && isValidId(signatureId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && isOwner(existing().ownerId);
+      allow create: if isVerified()
+        && isValidId(signatureId)
+        && isValidSignature(incoming())
+        && incoming().id == signatureId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(signatureId)
+        && isValidSignature(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit signature name, content, or active default state
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'body', 'isDefault', 'updatedAt'])
+          ||
+          // Action: Toggle active default signature only
+          incoming().diff(existing()).affectedKeys().hasOnly(['isDefault', 'updatedAt'])
+        );
+      allow delete: if isVerified() && isValidId(signatureId) && isOwner(existing().ownerId);
     }
 
     match /auditLogs/{auditLogId} {

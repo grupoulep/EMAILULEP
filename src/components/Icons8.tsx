@@ -803,3 +803,24 @@ export function I8SurveyLink(props: IconProps) {
   );
 }
 
+export function I8Signature(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      {/* iOS rounded signature badge with calligraphic stroke & nib */}
+      <rect x="2.5" y="3.5" width="19" height="17" rx="4.5" fill="url(#g8-full)" />
+      <path
+        d="M6.2 15.6C7.6 12.2 9.1 10.6 10.1 11.4C10.9 12.1 9.6 15.4 11.2 15.4C12.3 15.4 13.4 13.4 14.5 13.8C15.4 14.1 15.8 15.2 17.8 15.2"
+        stroke="#FFFFFF"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M14.3 6.8L17.2 9.7L12.1 14.8L9.6 15.4L10.2 12.9L14.3 6.8Z"
+        fill="#FFFFFF"
+      />
+    </svg>
+  );
+}
+
+

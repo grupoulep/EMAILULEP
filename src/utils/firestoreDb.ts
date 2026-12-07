@@ -16,6 +16,7 @@ import type {
   AuditLogEntry,
   ClientStatus,
   ClientUser,
+  EmailSignature,
   EmailTemplate,
   Folder,
   SurveyFieldKey,
@@ -32,6 +33,7 @@ const MAX_FOLDER_IDS = 50;
 let cachedFolders: Folder[] = [];
 let cachedUsers: ClientUser[] = [];
 let cachedTemplates: EmailTemplate[] = [];
+let cachedSignatures: EmailSignature[] = [];
 let cachedSurveys: SurveyLink[] = [];
 let cachedAuditLogs: AuditLogEntry[] = [];
 const pendingAuditSaveIds = new Set<string>();
@@ -229,6 +231,17 @@ function mapTemplateDoc(data: DocumentData, docId: string): EmailTemplate {
   };
 }
 
+function mapSignatureDoc(data: DocumentData, docId: string): EmailSignature {
+  return {
+    id: String(data.id ?? docId),
+    name: String(data.name ?? ''),
+    body: String(data.body ?? ''),
+    isDefault: Boolean(data.isDefault),
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
 function mapAuditDoc(data: DocumentData, docId: string): AuditLogEntry {
   const checks = (data.checks ?? {}) as Record<string, unknown>;
   const rawStatus = String(data.status ?? 'error');
@@ -266,6 +279,7 @@ export interface WorkspaceSnapshot {
   folders: Folder[];
   users: ClientUser[];
   templates: EmailTemplate[];
+  signatures: EmailSignature[];
   surveys: SurveyLink[];
   auditLogs: AuditLogEntry[];
 }
@@ -275,6 +289,7 @@ export function getCachedWorkspaceData(): WorkspaceSnapshot {
     folders: cachedFolders,
     users: cachedUsers,
     templates: cachedTemplates,
+    signatures: cachedSignatures,
     surveys: cachedSurveys,
     auditLogs: cachedAuditLogs,
   };
@@ -288,6 +303,7 @@ export function subscribeWorkspaceData(
   let foldersLoaded = false;
   let contactsLoaded = false;
   let templatesLoaded = false;
+  let signaturesLoaded = false;
   let surveysLoaded = false;
   let auditLoaded = false;
 
@@ -296,6 +312,7 @@ export function subscribeWorkspaceData(
       foldersLoaded &&
       contactsLoaded &&
       templatesLoaded &&
+      signaturesLoaded &&
       surveysLoaded &&
       auditLoaded
     ) {
@@ -303,6 +320,7 @@ export function subscribeWorkspaceData(
         folders: cachedFolders,
         users: cachedUsers,
         templates: cachedTemplates,
+        signatures: cachedSignatures,
         surveys: cachedSurveys,
         auditLogs: cachedAuditLogs,
       });
@@ -353,6 +371,18 @@ export function subscribeWorkspaceData(
     (err) => handleErr(err, 'templates'),
   );
 
+  const unsubSignatures = onSnapshot(
+    query(collection(db, 'signatures'), where('ownerId', '==', ownerId)),
+    (snap) => {
+      cachedSignatures = snap.docs
+        .map((d) => mapSignatureDoc(d.data(), d.id))
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      signaturesLoaded = true;
+      emitIfReady();
+    },
+    (err) => handleErr(err, 'signatures'),
+  );
+
   const unsubSurveys = onSnapshot(
     query(collection(db, 'surveys'), where('ownerId', '==', ownerId)),
     (snap) => {
@@ -381,11 +411,13 @@ export function subscribeWorkspaceData(
     unsubFolders();
     unsubContacts();
     unsubTemplates();
+    unsubSignatures();
     unsubSurveys();
     unsubAudit();
     cachedFolders = [];
     cachedUsers = [];
     cachedTemplates = [];
+    cachedSignatures = [];
     cachedSurveys = [];
     cachedAuditLogs = [];
     pendingAuditSaveIds.clear();
@@ -1022,6 +1054,177 @@ export async function deleteTemplateDoc(
   const path = `templates/${id}`;
   try {
     await deleteDoc(doc(db, 'templates', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+  return { deleted: true };
+}
+
+// --- SIGNATURES (FIRMAS DE CORREO) CRUD ---
+export async function createSignatureDoc(
+  payload: Partial<EmailSignature>,
+): Promise<EmailSignature> {
+  const ownerId = requireUid();
+  const name = clampTrimmed(payload.name, 160);
+  const body = clampString(payload.body, 750000);
+  const isDefault = Boolean(payload.isDefault);
+
+  if (!name) {
+    throw new Error('Debes asignar un nombre a la firma antes de guardarla.');
+  }
+
+  const id = makeUniqueId(
+    'FIR',
+    cachedSignatures.map((s) => s.id),
+  );
+  const nowIso = new Date().toISOString();
+  const path = `signatures/${id}`;
+
+  try {
+    if (isDefault) {
+      const batch = writeBatch(db);
+      for (const existingSig of cachedSignatures) {
+        if (existingSig.isDefault) {
+          batch.update(doc(db, 'signatures', existingSig.id), {
+            isDefault: false,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      batch.set(doc(db, 'signatures', id), {
+        id,
+        ownerId,
+        name,
+        body,
+        isDefault: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    } else {
+      await setDoc(doc(db, 'signatures', id), {
+        id,
+        ownerId,
+        name,
+        body,
+        isDefault: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+
+  return {
+    id,
+    name,
+    body,
+    isDefault,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export async function updateSignatureDoc(
+  id: string,
+  payload: Partial<EmailSignature>,
+): Promise<EmailSignature> {
+  requireUid();
+  const existing = cachedSignatures.find((s) => s.id === id);
+  if (!existing) {
+    throw new Error('Firma no encontrada.');
+  }
+
+  const updates: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  const next: EmailSignature = {
+    ...existing,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (payload.name !== undefined) {
+    const trimmed = clampTrimmed(payload.name, 160);
+    if (trimmed) {
+      next.name = trimmed;
+      updates.name = trimmed;
+    }
+  }
+  if (payload.body !== undefined) {
+    next.body = clampString(payload.body, 750000);
+    updates.body = next.body;
+  }
+  if (payload.isDefault !== undefined) {
+    next.isDefault = Boolean(payload.isDefault);
+    updates.isDefault = next.isDefault;
+  }
+
+  const path = `signatures/${id}`;
+  try {
+    if (payload.isDefault === true) {
+      const batch = writeBatch(db);
+      for (const other of cachedSignatures) {
+        if (other.id !== id && other.isDefault) {
+          batch.update(doc(db, 'signatures', other.id), {
+            isDefault: false,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      batch.update(doc(db, 'signatures', id), updates);
+      await batch.commit();
+    } else {
+      await updateDoc(doc(db, 'signatures', id), updates);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+
+  return next;
+}
+
+export async function setActiveSignatureDoc(
+  signatureId: string | null,
+): Promise<{ activeSignatureId: string | null }> {
+  requireUid();
+  if (signatureId !== null && !cachedSignatures.some((s) => s.id === signatureId)) {
+    throw new Error('La firma seleccionada no existe.');
+  }
+
+  const batch = writeBatch(db);
+  let hasChanges = false;
+
+  for (const sig of cachedSignatures) {
+    const shouldBeDefault = signatureId !== null && sig.id === signatureId;
+    if (sig.isDefault !== shouldBeDefault) {
+      batch.update(doc(db, 'signatures', sig.id), {
+        isDefault: shouldBeDefault,
+        updatedAt: serverTimestamp(),
+      });
+      hasChanges = true;
+    }
+  }
+
+  if (hasChanges) {
+    const path = signatureId ? `signatures/${signatureId}` : 'signatures';
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  }
+
+  return { activeSignatureId: signatureId };
+}
+
+export async function deleteSignatureDoc(
+  id: string,
+): Promise<{ deleted: boolean }> {
+  requireUid();
+  const path = `signatures/${id}`;
+  try {
+    await deleteDoc(doc(db, 'signatures', id));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }

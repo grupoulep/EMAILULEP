@@ -219,6 +219,55 @@
         "updatedAt"
       ]
     },
+    "EmailSignature": {
+      "title": "EmailSignature",
+      "description": "Firma de correo electrónico editable en HTML o texto enriquecido con selección de firma activa.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 750000
+        },
+        "isDefault": {
+          "type": "boolean",
+          "description": "Indica si esta firma está seleccionada como firma activa en los correos."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "body",
+        "isDefault",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "AuditLog": {
       "title": "AuditLog",
       "description": "Registro inmutable de auditoría para cada envío procesado.",
@@ -413,6 +462,10 @@
     "/templates/{templateId}": {
       "schema": { "$ref": "#/entities/EmailTemplate" },
       "description": "User-owned email templates."
+    },
+    "/signatures/{signatureId}": {
+      "schema": { "$ref": "#/entities/EmailSignature" },
+      "description": "User-owned email signatures with active default selection."
     },
     "/auditLogs/{auditLogId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

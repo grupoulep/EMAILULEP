@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   I8AuditShield,
   I8ChevronDown,
@@ -27,6 +27,7 @@ import type {
   AuditLogEntry,
   ClientUser,
   DispatchJob,
+  EmailSignature,
   EmailTemplate,
   Folder,
   GmailAccountInfo,
@@ -34,6 +35,10 @@ import type {
 } from '../types';
 import { api } from '../utils/api';
 import { exportAuditLogsToExcel } from '../utils/excel';
+import {
+  appendSignatureToEmailBody,
+  getActiveSignature,
+} from '../utils/signatureHtml';
 import {
   validateCampaignRecipients,
   type CampaignValidationResult,
@@ -51,6 +56,7 @@ type PendingConfirmation =
       previewRecipients: Array<{ name: string; email: string }>;
       templateName: string;
       templateId: string;
+      signatureName: string | null;
       estimatedSeconds: number;
     }
   | {
@@ -65,11 +71,13 @@ interface SendPanelProps {
   users: ClientUser[];
   folders: Folder[];
   templates: EmailTemplate[];
+  signatures: EmailSignature[];
   queue: QueueState;
   auditLogs: AuditLogEntry[];
   preselectedFolderId: string | null;
   onClearPreselectedFolder: () => void;
   onGoToTemplates: () => void;
+  onGoToSignatures: () => void;
   onGoToConnection: () => void;
   onFixMissingFields: (missingMap: Record<string, string[]>) => void;
   gmailAccount: GmailAccountInfo | null;
@@ -105,11 +113,13 @@ export function SendPanel({
   users,
   folders,
   templates,
+  signatures,
   queue,
   auditLogs,
   preselectedFolderId,
   onClearPreselectedFolder,
   onGoToTemplates,
+  onGoToSignatures,
   onGoToConnection,
   onFixMissingFields,
   gmailAccount,
@@ -127,6 +137,13 @@ export function SendPanel({
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
     templates[0]?.id ?? '',
   );
+  const defaultSignatureId = useMemo(
+    () => getActiveSignature(signatures)?.id ?? '__none__',
+    [signatures],
+  );
+  const [selectedSignatureId, setSelectedSignatureId] =
+    useState<string>(defaultSignatureId);
+  const prevDefaultSignatureIdRef = useRef<string>(defaultSignatureId);
   const [recipientSearch, setRecipientSearch] = useState('');
   const [activeTab, setActiveTab] = useState<MonitorTab>('timeline');
   const [auditSearch, setAuditSearch] = useState('');
@@ -148,6 +165,7 @@ export function SendPanel({
   const [foldersSectionOpen, setFoldersSectionOpen] = useState(true);
   const [usersSectionOpen, setUsersSectionOpen] = useState(false);
   const [templateSectionOpen, setTemplateSectionOpen] = useState(true);
+  const [signatureSectionOpen, setSignatureSectionOpen] = useState(true);
   const [kpiOpen, setKpiOpen] = useState(true);
 
   const [fixingRecipientId, setFixingRecipientId] = useState<string | null>(
@@ -173,6 +191,20 @@ export function SendPanel({
       setSelectedTemplateId(templates[0].id);
     }
   }, [templates, selectedTemplateId]);
+
+  useEffect(() => {
+    if (prevDefaultSignatureIdRef.current !== defaultSignatureId) {
+      prevDefaultSignatureIdRef.current = defaultSignatureId;
+      setSelectedSignatureId(defaultSignatureId);
+      return;
+    }
+    if (
+      selectedSignatureId !== '__none__' &&
+      !signatures.some((s) => s.id === selectedSignatureId)
+    ) {
+      setSelectedSignatureId(defaultSignatureId);
+    }
+  }, [defaultSignatureId, signatures, selectedSignatureId]);
 
   useEffect(() => {
     if (!queue.isRunning || queue.isPaused || !queue.nextDispatchAt) {
@@ -229,15 +261,34 @@ export function SendPanel({
     [templates, selectedTemplateId],
   );
 
+  const selectedSignature = useMemo(
+    () =>
+      selectedSignatureId === '__none__'
+        ? null
+        : signatures.find((s) => s.id === selectedSignatureId) ?? null,
+    [signatures, selectedSignatureId],
+  );
+
+  const effectiveTemplate = useMemo(() => {
+    if (!selectedTemplate) return null;
+    return {
+      subject: selectedTemplate.subject,
+      body: appendSignatureToEmailBody(
+        selectedTemplate.body,
+        selectedSignature?.body ?? null,
+      ),
+    };
+  }, [selectedTemplate, selectedSignature]);
+
   const liveValidation = useMemo<CampaignValidationResult | null>(() => {
-    if (!selectedTemplate || resolvedRecipients.length === 0) return null;
+    if (!effectiveTemplate || resolvedRecipients.length === 0) return null;
     return validateCampaignRecipients(
       resolvedRecipients,
-      selectedTemplate,
+      effectiveTemplate,
       folders,
       users,
     );
-  }, [resolvedRecipients, selectedTemplate, folders, users]);
+  }, [resolvedRecipients, effectiveTemplate, folders, users]);
 
   const deliveredJobs = useMemo(
     () => queue.jobs.filter((j) => j.status === 'entregado'),
@@ -326,10 +377,10 @@ export function SendPanel({
       return;
     }
 
-    // Strict check BEFORE sending any email: if 1 or more recipients lack any field used in the template, block ALL emails and show exact missing places
+    // Strict check BEFORE sending any email: if 1 or more recipients lack any field used in the template or signature, block ALL emails and show exact missing places
     const validation = validateCampaignRecipients(
       resolvedRecipients,
-      selectedTemplate,
+      effectiveTemplate ?? selectedTemplate,
       folders,
       users,
     );
@@ -353,6 +404,7 @@ export function SendPanel({
       })),
       templateName: selectedTemplate.name,
       templateId: selectedTemplate.id,
+      signatureName: selectedSignature ? selectedSignature.name : null,
       estimatedSeconds: Math.ceil(resolvedRecipients.length * CADENCE_SECONDS),
     });
   };
@@ -382,6 +434,7 @@ export function SendPanel({
             userIds: Array.from(selectedUserIds),
             folderIds: Array.from(selectedFolderIds),
             templateId: selectedTemplateId,
+            signatureId: selectedSignature ? selectedSignature.id : null,
             includeSubfolders,
             senderEmail: gmailAccount.email,
           },
@@ -825,6 +878,80 @@ export function SendPanel({
                         )}
                       </div>
                     )}
+                  </div>
+                )}
+              </div>
+
+              {/* Accordion 4: Firma de correo */}
+              <div className="bg-white">
+                <button
+                  type="button"
+                  onClick={() => setSignatureSectionOpen((v) => !v)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left bg-white"
+                >
+                  <span className="flex items-center gap-2 text-[13px] font-semibold text-[#0F172A]">
+                    {signatureSectionOpen ? (
+                      <I8ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <I8ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    4. Firma
+                  </span>
+                  <span
+                    className={`text-[11px] truncate max-w-[130px] ${
+                      selectedSignature
+                        ? 'text-[#16A34A] font-medium'
+                        : 'text-[#64748B]'
+                    }`}
+                  >
+                    {selectedSignature ? selectedSignature.name : 'Sin firma'}
+                  </span>
+                </button>
+
+                {signatureSectionOpen && (
+                  <div className="px-4 pb-4 space-y-2 bg-white">
+                    <select
+                      aria-label="Seleccionar firma para este envío"
+                      value={selectedSignatureId}
+                      onChange={(e) => setSelectedSignatureId(e.target.value)}
+                      className="w-full h-9 px-2.5 text-[12px] bg-white border border-[#CBD5E1] rounded-lg text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
+                    >
+                      <option value="__none__">
+                        Sin firma (no poner firma)
+                      </option>
+                      {signatures.map((sig) => (
+                        <option key={sig.id} value={sig.id}>
+                          {sig.name}
+                          {sig.isDefault ? ' (Activa)' : ''}
+                        </option>
+                      ))}
+                    </select>
+
+                    {selectedSignature ? (
+                      <div className="p-2.5 rounded-lg bg-white border border-[#E2E8F0] text-[11px] space-y-1">
+                        <div className="font-semibold text-[#0F172A] truncate">
+                          {selectedSignature.name}
+                        </div>
+                        <p className="text-[#64748B] line-clamp-2">
+                          {stripHtmlTags(selectedSignature.body) ||
+                            'Firma visual con imágenes u objetos'}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#64748B]">
+                        Los correos saldrán sin firma al final del mensaje.
+                      </p>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={onGoToSignatures}
+                      className="text-[11px] font-semibold text-[#1D4ED8] hover:underline"
+                    >
+                      {signatures.length === 0
+                        ? 'Crear primera firma'
+                        : 'Gestionar firmas'}
+                    </button>
                   </div>
                 )}
               </div>
@@ -1663,13 +1790,21 @@ export function SendPanel({
                   </span>
                 </div>
                 {pendingConfirmation.kind === 'campaign' && (
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#64748B]">Plantilla:</span>
-                    <span className="font-medium text-[#0F172A] truncate">
-                      {pendingConfirmation.templateId} ·{' '}
-                      {pendingConfirmation.templateName}
-                    </span>
-                  </div>
+                  <>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#64748B]">Plantilla:</span>
+                      <span className="font-medium text-[#0F172A] truncate">
+                        {pendingConfirmation.templateId} ·{' '}
+                        {pendingConfirmation.templateName}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-[#64748B]">Firma:</span>
+                      <span className="font-medium text-[#0F172A] truncate">
+                        {pendingConfirmation.signatureName ?? 'Sin firma'}
+                      </span>
+                    </div>
+                  </>
                 )}
                 <div className="flex justify-between gap-2">
                   <span className="text-[#64748B]">Duración estimada:</span>

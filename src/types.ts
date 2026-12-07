@@ -3,6 +3,7 @@ export type SidebarSection =
   | 'encuesta'
   | 'carpetas'
   | 'plantillas'
+  | 'firmas'
   | 'enviar'
   | 'conexion';
 
@@ -87,6 +88,15 @@ export interface EmailTemplate {
   updatedAt: string;
 }
 
+export interface EmailSignature {
+  id: string;
+  name: string;
+  body: string;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type DispatchItemStatus =
   | 'pendiente'
   | 'enviando'
@@ -131,6 +141,7 @@ export interface DispatchJob {
   folderName: string;
   templateId: string;
   templateName: string;
+  signatureId?: string | null;
   resolvedSubject: string;
   resolvedBody: string;
   status: DispatchItemStatus;
@@ -159,6 +170,7 @@ export interface AppDatabaseState {
   folders: Folder[];
   users: ClientUser[];
   templates: EmailTemplate[];
+  signatures: EmailSignature[];
   queue: QueueState;
   auditLogs: AuditLogEntry[];
 }

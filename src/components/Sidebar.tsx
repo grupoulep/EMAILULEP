@@ -9,6 +9,7 @@ import {
   I8PanelClose,
   I8PanelOpen,
   I8SendPlane,
+  I8Signature,
   I8SurveyLink,
   I8TemplateDoc,
   I8UsersSheet,
@@ -21,6 +22,8 @@ interface SidebarProps {
   surveyCount: number;
   folderCount: number;
   templateCount: number;
+  signatureCount: number;
+  hasActiveSignature: boolean;
   queue: QueueState;
   gmailAccount: GmailAccountInfo | null;
   mobileOpen: boolean;
@@ -34,6 +37,8 @@ export function Sidebar({
   surveyCount,
   folderCount,
   templateCount,
+  signatureCount,
+  hasActiveSignature,
   queue,
   gmailAccount,
   mobileOpen,
@@ -81,6 +86,13 @@ export function Sidebar({
       label: 'Plantillas',
       Icon: I8TemplateDoc,
       meta: String(templateCount),
+    },
+    {
+      id: 'firmas',
+      label: 'Firmas',
+      Icon: I8Signature,
+      meta: hasActiveSignature ? 'Activa' : String(signatureCount),
+      isPositive: hasActiveSignature,
     },
     {
       id: 'enviar',
