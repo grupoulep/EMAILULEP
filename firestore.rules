@@ -41,6 +41,18 @@ service cloud.firestore {
         && (list.size() == 0 || isValidId(list[0]));
     }
 
+    function isValidUserIdsList(list) {
+      return list is list
+        && list.size() <= 200
+        && (list.size() == 0 || isValidId(list[0]));
+    }
+
+    function isValidShortStringList(list, maxItems, maxItemSize) {
+      return list is list
+        && list.size() <= maxItems
+        && (list.size() == 0 || (list[0] is string && list[0].size() <= maxItemSize));
+    }
+
     function isValidSurveyFieldList(list) {
       return list is list
         && list.size() >= 1
@@ -98,6 +110,7 @@ service cloud.firestore {
         && (!('customField2' in data) || (data.customField2 is string && data.customField2.size() <= 250))
         && (!('customField3' in data) || (data.customField3 is string && data.customField3.size() <= 250))
         && (!('surveyId' in data) || data.surveyId == null || isValidSurveyToken(data.surveyId))
+        && (!('excluded' in data) || data.excluded is bool)
         && isValidFolderIdsList(data.folderIds)
         && data.status is string && data.status in ['activo', 'pendiente', 'inactivo']
         && data.notes is string && data.notes.size() <= 1000
@@ -113,7 +126,7 @@ service cloud.firestore {
           'id', 'ownerId', 'fullName', 'email', 'company', 'phone', 'role',
           'department', 'city', 'country', 'address', 'documentId',
           'customField1', 'customField2', 'customField3', 'surveyId',
-          'folderIds', 'status', 'notes', 'createdAt', 'updatedAt'
+          'folderIds', 'status', 'excluded', 'notes', 'createdAt', 'updatedAt'
         ])
         && isValidContactFields(data)
         && data.ownerId == request.auth.uid;
@@ -282,6 +295,44 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidCampaign(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'templateId', 'templateName', 'signatureId', 'signatureName',
+          'folderIds', 'folderNames', 'userIds', 'includeSubfolders', 'attachmentNames',
+          'senderEmail', 'totalRecipients', 'sentCount', 'errorCount', 'inTransitCount',
+          'skippedExcludedCount', 'status', 'startedAt', 'completedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'templateId', 'templateName', 'signatureId', 'signatureName',
+          'folderIds', 'folderNames', 'userIds', 'includeSubfolders', 'attachmentNames',
+          'senderEmail', 'totalRecipients', 'sentCount', 'errorCount', 'inTransitCount',
+          'skippedExcludedCount', 'status', 'startedAt', 'completedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.templateId is string && data.templateId.size() >= 1 && data.templateId.size() <= 128
+        && data.templateName is string && data.templateName.size() <= 160
+        && (data.signatureId == null || isValidId(data.signatureId))
+        && (data.signatureName == null || (data.signatureName is string && data.signatureName.size() <= 160))
+        && isValidFolderIdsList(data.folderIds)
+        && isValidShortStringList(data.folderNames, 50, 120)
+        && isValidUserIdsList(data.userIds)
+        && data.includeSubfolders is bool
+        && isValidShortStringList(data.attachmentNames, 10, 200)
+        && data.senderEmail is string && data.senderEmail.size() <= 254
+        && data.totalRecipients is int && data.totalRecipients >= 0 && data.totalRecipients <= 100000
+        && data.sentCount is int && data.sentCount >= 0 && data.sentCount <= 100000
+        && data.errorCount is int && data.errorCount >= 0 && data.errorCount <= 100000
+        && data.inTransitCount is int && data.inTransitCount >= 0 && data.inTransitCount <= 100000
+        && data.skippedExcludedCount is int && data.skippedExcludedCount >= 0 && data.skippedExcludedCount <= 100000
+        && data.status is string && data.status in ['en_curso', 'completada', 'pausada', 'cancelada']
+        && data.startedAt is string && data.startedAt.size() >= 1 && data.startedAt.size() <= 64
+        && (data.completedAt == null || (data.completedAt is string && data.completedAt.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function ownsParentFolder(parentId) {
       return parentId == null
         || (
@@ -357,8 +408,11 @@ service cloud.firestore {
             'fullName', 'email', 'company', 'phone', 'role',
             'department', 'city', 'country', 'address', 'documentId',
             'customField1', 'customField2', 'customField3',
-            'folderIds', 'status', 'notes', 'updatedAt'
+            'folderIds', 'status', 'excluded', 'notes', 'updatedAt'
           ])
+          ||
+          // Action: Toggle excluded (do-not-send) status only
+          incoming().diff(existing()).affectedKeys().hasOnly(['excluded', 'updatedAt'])
           ||
           // Action: Update folder assignment only
           incoming().diff(existing()).affectedKeys().hasOnly(['folderIds', 'updatedAt'])
@@ -464,6 +518,29 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['isDefault', 'updatedAt'])
         );
       allow delete: if isVerified() && isValidId(signatureId) && isOwner(existing().ownerId);
+    }
+
+    match /campaigns/{campaignId} {
+      allow get: if isSignedIn() && isValidId(campaignId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && isOwner(existing().ownerId);
+      allow create: if isVerified()
+        && isValidId(campaignId)
+        && isValidCampaign(incoming())
+        && incoming().id == campaignId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(campaignId)
+        && isValidCampaign(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'sentCount', 'errorCount', 'inTransitCount', 'status', 'completedAt', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(campaignId) && isOwner(existing().ownerId);
     }
 
     match /auditLogs/{auditLogId} {

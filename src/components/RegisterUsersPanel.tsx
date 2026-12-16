@@ -15,14 +15,18 @@ import {
   I8Trash,
   I8Upload,
 } from './Icons8';
+import { Ban, CheckCircle2, Sparkles } from 'lucide-react';
 import type { ClientStatus, ClientUser, Folder } from '../types';
 import { api } from '../utils/api';
+import { analyzeContactHygiene } from '../utils/contactHygiene';
 import {
   downloadExcelTemplate,
   exportUsersToExcel,
   parseUsersFromExcel,
 } from '../utils/excel';
+import { formatUserFriendlyFirestoreError } from '../utils/firebase';
 import { reportSaveSuccess } from '../utils/saveStatus';
+import { ContactHygieneModal } from './ContactHygieneModal';
 import { MultiFolderSelect } from './MultiFolderSelect';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -233,6 +237,10 @@ export function RegisterUsersPanel({
   const [onlyMissingFilter, setOnlyMissingFilter] = useState<boolean>(
     Boolean(highlightMissingCells && Object.keys(highlightMissingCells).length > 0),
   );
+  const [quickViewFilter, setQuickViewFilter] = useState<
+    'all' | 'excluded' | 'issues'
+  >('all');
+  const [hygieneModalOpen, setHygieneModalOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [editingCell, setEditingCell] = useState<{
     userId: string;
@@ -282,6 +290,8 @@ export function RegisterUsersPanel({
   const draftUserIdRef = useRef<string | null>(null);
   const draftRowRef = useRef(draftRow);
   const folderFilterRef = useRef(folderFilter);
+  const editingCellRef = useRef(editingCell);
+  const editValueRef = useRef(editValue);
 
   useEffect(() => {
     draftUserIdRef.current = draftUserId;
@@ -294,6 +304,9 @@ export function RegisterUsersPanel({
   useEffect(() => {
     folderFilterRef.current = folderFilter;
   }, [folderFilter]);
+
+  editingCellRef.current = editingCell;
+  editValueRef.current = editValue;
 
   const draftHasContent = useMemo(
     () =>
@@ -359,11 +372,34 @@ export function RegisterUsersPanel({
     return Object.keys(next).length > 0 ? next : null;
   }, [highlightMissingCells, users]);
 
+  const hygieneReport = useMemo(() => analyzeContactHygiene(users), [users]);
+
+  const excludedCount = useMemo(
+    () => users.filter((u) => Boolean(u.excluded)).length,
+    [users],
+  );
+
+  const hygieneIssueRowCount = useMemo(() => {
+    const set = new Set<string>([
+      ...hygieneReport.duplicateContactIds,
+      ...hygieneReport.invalidEmailIds,
+    ]);
+    return set.size;
+  }, [hygieneReport]);
+
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return users.filter((u) => {
       if (draftUserId && u.id === draftUserId) return false;
       if (onlyMissingFilter && activeMissingMap && !activeMissingMap[u.id]) {
+        return false;
+      }
+      if (quickViewFilter === 'excluded' && !u.excluded) return false;
+      if (
+        quickViewFilter === 'issues' &&
+        !hygieneReport.duplicateContactIds.has(u.id) &&
+        !hygieneReport.invalidEmailIds.has(u.id)
+      ) {
         return false;
       }
       if (folderFilter === 'unassigned' && u.folderIds.length > 0) return false;
@@ -404,6 +440,8 @@ export function RegisterUsersPanel({
     folderMap,
     onlyMissingFilter,
     activeMissingMap,
+    quickViewFilter,
+    hygieneReport,
   ]);
 
   const validEmailCount = useMemo(
@@ -433,21 +471,6 @@ export function RegisterUsersPanel({
     });
   };
 
-  const startEditing = (user: ClientUser, field: EditableField) => {
-    if (cellAutoSaveTimerRef.current) {
-      clearTimeout(cellAutoSaveTimerRef.current);
-      cellAutoSaveTimerRef.current = null;
-    }
-    const initialVal = String(user[field] ?? '');
-    setEditingCell({ userId: user.id, field });
-    setEditValue(initialVal);
-    lastSavedCellRef.current = {
-      userId: user.id,
-      field,
-      value: initialVal,
-    };
-  };
-
   const persistCellValue = useCallback(
     async (userId: string, field: EditableField, nextVal: string) => {
       if (
@@ -467,7 +490,10 @@ export function RegisterUsersPanel({
         return true;
       } catch (err) {
         onNotify(
-          err instanceof Error ? err.message : 'No se pudo actualizar la celda.',
+          formatUserFriendlyFirestoreError(
+            err,
+            'No se pudo actualizar la celda en la nube.',
+          ),
           'error',
         );
         return false;
@@ -475,6 +501,32 @@ export function RegisterUsersPanel({
     },
     [onNotify],
   );
+
+  const startEditing = (user: ClientUser, field: EditableField) => {
+    if (cellAutoSaveTimerRef.current) {
+      clearTimeout(cellAutoSaveTimerRef.current);
+      cellAutoSaveTimerRef.current = null;
+    }
+    const prevCell = editingCellRef.current;
+    if (
+      prevCell &&
+      (prevCell.userId !== user.id || prevCell.field !== field)
+    ) {
+      void persistCellValue(
+        prevCell.userId,
+        prevCell.field,
+        editValueRef.current,
+      );
+    }
+    const initialVal = String(user[field] ?? '');
+    setEditingCell({ userId: user.id, field });
+    setEditValue(initialVal);
+    lastSavedCellRef.current = {
+      userId: user.id,
+      field,
+      value: initialVal,
+    };
+  };
 
   // Automatic debounced save while typing in an active cell
   useEffect(() => {
@@ -532,9 +584,10 @@ export function RegisterUsersPanel({
       await api.updateUser(user.id, { folderIds: nextFolderIds });
     } catch (err) {
       onNotify(
-        err instanceof Error
-          ? err.message
-          : 'No se pudieron actualizar las carpetas.',
+        formatUserFriendlyFirestoreError(
+          err,
+          'No se pudieron actualizar las carpetas en la nube.',
+        ),
         'error',
       );
     }
@@ -616,7 +669,15 @@ export function RegisterUsersPanel({
     draftAutoSaveTimerRef.current = setTimeout(() => {
       draftAutoSaveTimerRef.current = null;
       void persistDraftRow(draftRowRef.current, folderFilterRef.current).catch(
-        () => {},
+        (err) => {
+          onNotify(
+            formatUserFriendlyFirestoreError(
+              err,
+              'No se pudo guardar el nuevo registro en la nube.',
+            ),
+            'error',
+          );
+        },
       );
     }, 850);
 
@@ -626,11 +687,36 @@ export function RegisterUsersPanel({
         draftAutoSaveTimerRef.current = null;
       }
     };
-  }, [draftRow, draftHasContent, draftUserId, folderFilter, buildDraftPayload, persistDraftRow]);
+  }, [
+    draftRow,
+    draftHasContent,
+    draftUserId,
+    folderFilter,
+    buildDraftPayload,
+    persistDraftRow,
+    onNotify,
+  ]);
 
-  // Ensure any typed draft is flushed if user leaves the section before 850ms
+  // Ensure any active cell edit or typed draft row is flushed if user leaves the section before debounce finishes
   useEffect(() => {
     return () => {
+      if (cellAutoSaveTimerRef.current) {
+        clearTimeout(cellAutoSaveTimerRef.current);
+        cellAutoSaveTimerRef.current = null;
+      }
+      const pendingCell = editingCellRef.current;
+      if (pendingCell) {
+        void persistCellValue(
+          pendingCell.userId,
+          pendingCell.field,
+          editValueRef.current,
+        );
+      }
+
+      if (draftAutoSaveTimerRef.current) {
+        clearTimeout(draftAutoSaveTimerRef.current);
+        draftAutoSaveTimerRef.current = null;
+      }
       const row = draftRowRef.current;
       const hasAny = Boolean(
         row.fullName.trim() ||
@@ -649,10 +735,18 @@ export function RegisterUsersPanel({
           row.notes.trim(),
       );
       if (hasAny) {
-        void persistDraftRow(row, folderFilterRef.current).catch(() => {});
+        void persistDraftRow(row, folderFilterRef.current).catch((err) => {
+          onNotify(
+            formatUserFriendlyFirestoreError(
+              err,
+              'No se pudo guardar el nuevo registro en la nube.',
+            ),
+            'error',
+          );
+        });
       }
     };
-  }, [persistDraftRow]);
+  }, [persistCellValue, persistDraftRow, onNotify]);
 
   const handleAddBlankRow = async () => {
     try {
@@ -668,10 +762,10 @@ export function RegisterUsersPanel({
         field: 'fullName',
         value: '',
       };
-      onNotify('Nueva fila creada. Cada celda se guarda automáticamente.', 'info');
+      onNotify('Nueva fila creada. Cada celda se guarda automáticamente en la nube.', 'info');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al crear fila.',
+        formatUserFriendlyFirestoreError(err, 'Error al crear fila.'),
         'error',
       );
     }
@@ -708,7 +802,10 @@ export function RegisterUsersPanel({
       );
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'No se pudo guardar el registro.',
+        formatUserFriendlyFirestoreError(
+          err,
+          'No se pudo guardar el registro en la nube.',
+        ),
         'error',
       );
     } finally {
@@ -792,7 +889,7 @@ export function RegisterUsersPanel({
       setPendingImport(null);
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al importar registros.',
+        formatUserFriendlyFirestoreError(err, 'Error al importar registros.'),
         'error',
       );
     } finally {
@@ -833,7 +930,7 @@ export function RegisterUsersPanel({
       setBatchFolderIds([]);
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al asignar carpetas.',
+        formatUserFriendlyFirestoreError(err, 'Error al asignar carpetas.'),
         'error',
       );
     }
@@ -847,7 +944,7 @@ export function RegisterUsersPanel({
       onNotify(`${res.deletedCount} registros eliminados.`, 'info');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al eliminar registros.',
+        formatUserFriendlyFirestoreError(err, 'Error al eliminar registros.'),
         'error',
       );
     }
@@ -885,7 +982,50 @@ export function RegisterUsersPanel({
       });
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al eliminar fila.',
+        formatUserFriendlyFirestoreError(err, 'Error al eliminar fila.'),
+        'error',
+      );
+    }
+  };
+
+  const handleToggleExcludedSingle = async (user: ClientUser) => {
+    const nextExcluded = !Boolean(user.excluded);
+    try {
+      await api.updateUser(user.id, { excluded: nextExcluded });
+      onNotify(
+        nextExcluded
+          ? `"${user.fullName || user.email}" marcado como No enviar.`
+          : `"${user.fullName || user.email}" reactivado para envíos.`,
+        'info',
+      );
+    } catch (err) {
+      onNotify(
+        formatUserFriendlyFirestoreError(
+          err,
+          'No se pudo actualizar estado de exclusión.',
+        ),
+        'error',
+      );
+    }
+  };
+
+  const handleBulkSetExcluded = async (excluded: boolean) => {
+    if (selectedIds.size === 0) return;
+    try {
+      const res = await api.setUsersExcluded(Array.from(selectedIds), excluded);
+      setSelectedIds(new Set());
+      onNotify(
+        excluded
+          ? `${res.updatedCount} contacto(s) marcados como No enviar.`
+          : `${res.updatedCount} contacto(s) reactivados para envíos.`,
+        'success',
+      );
+    } catch (err) {
+      onNotify(
+        formatUserFriendlyFirestoreError(
+          err,
+          'No se pudo actualizar la lista de excluidos.',
+        ),
         'error',
       );
     }
@@ -910,9 +1050,41 @@ export function RegisterUsersPanel({
             {invalidEmailCount > 0 && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="tabular-nums text-[#DC2626] font-medium">
+                <button
+                  type="button"
+                  onClick={() => setHygieneModalOpen(true)}
+                  className="tabular-nums text-[#DC2626] font-medium hover:underline"
+                >
                   {invalidEmailCount} con error de formato
-                </span>
+                </button>
+              </>
+            )}
+            {hygieneReport.duplicateGroups.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => setHygieneModalOpen(true)}
+                  className="tabular-nums text-[#D97706] font-medium hover:underline"
+                >
+                  {hygieneReport.extraDuplicateCount} duplicados
+                </button>
+              </>
+            )}
+            {excludedCount > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setQuickViewFilter((prev) =>
+                      prev === 'excluded' ? 'all' : 'excluded',
+                    )
+                  }
+                  className="tabular-nums text-[#DC2626] font-medium hover:underline"
+                >
+                  {excludedCount} No enviar
+                </button>
               </>
             )}
             <span aria-hidden="true">·</span>
@@ -920,8 +1092,26 @@ export function RegisterUsersPanel({
           </div>
         </div>
 
-        {/* Compact Encuesta + Excel Dropdown + Nueva Fila */}
+        {/* Compact Revisar base + Encuesta + Excel Dropdown + Nueva Fila */}
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setHygieneModalOpen(true)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-[13px] font-medium bg-white border rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              hygieneReport.totalIssues > 0
+                ? 'border-[#F59E0B] text-[#B45309] hover:border-[#D97706]'
+                : 'border-[#CBD5E1] text-[#0F172A] hover:border-[#0F172A]'
+            }`}
+            title="Detectar duplicados y correos mal escritos"
+          >
+            <Sparkles className="h-4 w-4" />
+            <span>
+              {hygieneReport.totalIssues > 0
+                ? `Revisar base (${hygieneReport.totalIssues})`
+                : 'Revisar base'}
+            </span>
+          </button>
+
           {onOpenSurvey && (
             <button
               type="button"
@@ -1147,6 +1337,26 @@ export function RegisterUsersPanel({
               </option>
             ))}
           </select>
+
+          <select
+            value={quickViewFilter}
+            onChange={(e) => {
+              setQuickViewFilter(
+                e.target.value as 'all' | 'excluded' | 'issues',
+              );
+              setSelectedIds(new Set());
+            }}
+            aria-label="Filtrar por estado de envío o calidad"
+            className="h-9 px-3 text-[13px] bg-white border border-[#CBD5E1] rounded-lg text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
+          >
+            <option value="all">Todos los estados</option>
+            <option value="excluded">
+              Excluidos / No enviar ({excludedCount})
+            </option>
+            <option value="issues">
+              Duplicados o error ({hygieneIssueRowCount})
+            </option>
+          </select>
         </div>
 
         {selectedIds.size > 0 ? (
@@ -1218,6 +1428,26 @@ export function RegisterUsersPanel({
             >
               <I8FolderInput className="h-4 w-4" />
               Guardar
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleBulkSetExcluded(true)}
+              title="Excluir seleccionados de futuros envíos"
+              className="inline-flex items-center gap-1 h-9 px-2.5 text-[12px] font-medium text-[#B45309] bg-white border border-[#FCD34D] rounded-lg hover:border-[#D97706] whitespace-nowrap shrink-0"
+            >
+              <Ban className="h-3.5 w-3.5" />
+              <span>No enviar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleBulkSetExcluded(false)}
+              title="Permitir envíos a seleccionados"
+              className="inline-flex items-center gap-1 h-9 px-2.5 text-[12px] font-medium text-[#15803D] bg-white border border-[#86EFAC] rounded-lg hover:border-[#16A34A] whitespace-nowrap shrink-0"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              <span>Permitir</span>
             </button>
 
             <button
@@ -1303,7 +1533,7 @@ export function RegisterUsersPanel({
                   {'{{notas}}'}
                 </div>
               </th>
-              <th className="w-11 px-2 py-2.5 text-center font-medium text-[#64748B] bg-white">
+              <th className="w-[78px] px-2 py-2.5 text-center font-medium text-[#64748B] bg-white">
                 <span className="sr-only">Acciones</span>
               </th>
             </tr>
@@ -1369,15 +1599,35 @@ export function RegisterUsersPanel({
                           ? 'text-[#DC2626] font-medium text-[12px]'
                           : !value
                             ? 'text-[#94A3B8] italic'
-                            : isEmail && !emailValid
-                              ? 'text-[#DC2626] font-mono text-[12px]'
-                              : isMono
-                                ? 'font-mono text-[12px] text-[#334155]'
-                                : 'text-[#0F172A]'
+                            : isEmail && user.excluded
+                              ? 'text-[#94A3B8] line-through font-mono text-[12px]'
+                              : isEmail && !emailValid
+                                ? 'text-[#DC2626] font-mono text-[12px]'
+                                : isMono
+                                  ? 'font-mono text-[12px] text-[#334155]'
+                                  : 'text-[#0F172A]'
                       }`}
                     >
                       {value || (isMissingHighlight ? 'Falta llenar' : placeholder)}
                     </span>
+                    {isEmail && user.excluded && (
+                      <span
+                        title="Excluido: no recibirá correos"
+                        className="px-1.5 py-0.5 rounded bg-[#FEE2E2] text-[#DC2626] text-[10px] font-semibold shrink-0"
+                      >
+                        No enviar
+                      </span>
+                    )}
+                    {isEmail &&
+                      !user.excluded &&
+                      hygieneReport.duplicateContactIds.has(user.id) && (
+                        <span
+                          title="Contacto duplicado — revisa en Revisar base"
+                          className="px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#B45309] text-[10px] font-semibold shrink-0"
+                        >
+                          Dup
+                        </span>
+                      )}
                     {((isEmail && value && !emailValid) ||
                       (isMissingHighlight && !value)) && (
                       <span
@@ -1460,16 +1710,39 @@ export function RegisterUsersPanel({
                   <td className="p-0 border-r border-[#E2E8F0] bg-white">
                     {renderTextCell('notes', 'Agregar nota...')}
                   </td>
-                  <td className="px-2 py-0 text-center bg-white">
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteSingle(user.id)}
-                      className="p-1.5 text-[#64748B] hover:text-[#DC2626] opacity-75 group-hover:opacity-100 transition-colors rounded bg-white"
-                      title="Eliminar registro"
-                      aria-label={`Eliminar ${user.fullName}`}
-                    >
-                      <I8Trash className="h-4 w-4" />
-                    </button>
+                  <td className="px-1.5 py-0 text-center bg-white">
+                    <div className="inline-flex items-center justify-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleExcludedSingle(user)}
+                        className={`p-1.5 rounded bg-white transition-colors ${
+                          user.excluded
+                            ? 'text-[#DC2626] hover:text-[#16A34A]'
+                            : 'text-[#94A3B8] hover:text-[#D97706] opacity-75 group-hover:opacity-100'
+                        }`}
+                        title={
+                          user.excluded
+                            ? 'Reactivar envíos para este contacto'
+                            : 'Marcar como No enviar (lista de excluidos)'
+                        }
+                        aria-label={
+                          user.excluded
+                            ? `Permitir envíos a ${user.fullName || user.email}`
+                            : `Excluir de envíos a ${user.fullName || user.email}`
+                        }
+                      >
+                        <Ban className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSingle(user.id)}
+                        className="p-1.5 text-[#64748B] hover:text-[#DC2626] opacity-75 group-hover:opacity-100 transition-colors rounded bg-white"
+                        title="Eliminar registro"
+                        aria-label={`Eliminar ${user.fullName}`}
+                      >
+                        <I8Trash className="h-4 w-4" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               );
@@ -1617,6 +1890,14 @@ export function RegisterUsersPanel({
           </button>
         </div>
       </div>
+      {hygieneModalOpen && (
+        <ContactHygieneModal
+          report={hygieneReport}
+          folders={folders}
+          onClose={() => setHygieneModalOpen(false)}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 }

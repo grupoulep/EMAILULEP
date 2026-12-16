@@ -1,3 +1,5 @@
+import { formatUserFriendlyFirestoreError } from './firebase';
+
 export type SaveStatusState = 'idle' | 'saving' | 'saved' | 'error';
 
 export interface SaveStatusSnapshot {
@@ -32,6 +34,10 @@ function clearHideTimer(): void {
   }
 }
 
+export function hasPendingCloudWrites(): boolean {
+  return pendingCount > 0;
+}
+
 export function subscribeSaveStatus(listener: Listener): () => void {
   listeners.add(listener);
   listener(current);
@@ -45,7 +51,7 @@ export function dismissSaveStatus(): void {
   emit({ state: 'idle', message: '', updatedAt: Date.now() });
 }
 
-export function reportSaveSuccess(message = 'Guardado automáticamente'): void {
+export function reportSaveSuccess(message = 'Guardado en la nube'): void {
   clearHideTimer();
   emit({ state: 'saved', message, updatedAt: Date.now() });
   hideTimer = setTimeout(() => {
@@ -55,7 +61,7 @@ export function reportSaveSuccess(message = 'Guardado automáticamente'): void {
   }, 3200);
 }
 
-export function reportSaveError(message = 'No se pudo guardar'): void {
+export function reportSaveError(message = 'No se pudo guardar en la nube'): void {
   clearHideTimer();
   emit({ state: 'error', message, updatedAt: Date.now() });
 }
@@ -68,7 +74,7 @@ export async function trackSave<T>(
   clearHideTimer();
   emit({
     state: 'saving',
-    message: labels?.saving ?? 'Guardando cambios...',
+    message: labels?.saving ?? 'Guardando en la nube...',
     updatedAt: Date.now(),
   });
 
@@ -76,19 +82,21 @@ export async function trackSave<T>(
     const result = await operation();
     pendingCount = Math.max(0, pendingCount - 1);
     if (pendingCount === 0) {
-      reportSaveSuccess(labels?.saved ?? 'Guardado correctamente');
+      reportSaveSuccess(labels?.saved ?? 'Guardado en la nube');
     }
     return result;
   } catch (err) {
     pendingCount = Math.max(0, pendingCount - 1);
-    const reason =
-      err instanceof Error && err.message && !err.message.startsWith('{')
-        ? err.message
-        : null;
-    reportSaveError(
-      labels?.error ??
-        (reason ? `No se pudo guardar: ${reason}` : 'No se pudo guardar'),
+    const friendly = formatUserFriendlyFirestoreError(
+      err,
+      labels?.error ?? 'No se pudo guardar en la nube',
     );
+    const prefix = labels?.error;
+    const message =
+      prefix && !friendly.toLowerCase().includes(prefix.toLowerCase())
+        ? `${prefix}: ${friendly}`
+        : friendly;
+    reportSaveError(message);
     throw err;
   }
 }

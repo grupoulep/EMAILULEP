@@ -14,6 +14,8 @@ import {
 } from 'firebase/firestore';
 import type {
   AuditLogEntry,
+  CampaignRecord,
+  CampaignStatus,
   ClientStatus,
   ClientUser,
   EmailSignature,
@@ -28,6 +30,7 @@ import { SURVEY_FIELD_KEYS_SET } from './surveyFields';
 const ID_PATTERN = /^[a-zA-Z0-9_\-]+$/;
 const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 const MAX_FOLDER_IDS = 50;
+const MAX_RICH_HTML_BYTES = 700000;
 
 // In-memory snapshot mirrors for local lookups & sequential ID generation
 let cachedFolders: Folder[] = [];
@@ -35,15 +38,50 @@ let cachedUsers: ClientUser[] = [];
 let cachedTemplates: EmailTemplate[] = [];
 let cachedSignatures: EmailSignature[] = [];
 let cachedSurveys: SurveyLink[] = [];
+let cachedCampaigns: CampaignRecord[] = [];
 let cachedAuditLogs: AuditLogEntry[] = [];
 const pendingAuditSaveIds = new Set<string>();
+const workspaceListeners = new Set<(data: WorkspaceSnapshot) => void>();
+
+function emitWorkspaceSnapshot(): void {
+  const snapshot: WorkspaceSnapshot = {
+    folders: [...cachedFolders],
+    users: [...cachedUsers],
+    templates: [...cachedTemplates],
+    signatures: [...cachedSignatures],
+    surveys: [...cachedSurveys],
+    campaigns: [...cachedCampaigns],
+    auditLogs: [...cachedAuditLogs],
+  };
+  for (const listener of workspaceListeners) {
+    listener(snapshot);
+  }
+}
+
+function upsertById<T extends { id: string }>(
+  list: T[],
+  item: T,
+  sortFn: (a: T, b: T) => number,
+): T[] {
+  const idx = list.findIndex((entry) => entry.id === item.id);
+  const next =
+    idx >= 0
+      ? list.map((entry, i) => (i === idx ? item : entry))
+      : [...list, item];
+  return next.sort(sortFn);
+}
 
 function requireUid(): string {
-  const uid = auth.currentUser?.uid;
-  if (!uid) {
-    throw new Error('Debes iniciar sesión para guardar cambios.');
+  const user = auth.currentUser;
+  if (!user?.uid) {
+    throw new Error('Debes iniciar sesión con Google para guardar cambios en la nube.');
   }
-  return uid;
+  if (user.emailVerified === false) {
+    throw new Error(
+      'Tu cuenta de Google necesita correo verificado para guardar cambios en la base de datos.',
+    );
+  }
+  return user.uid;
 }
 
 function clampString(value: unknown, maxLen: number): string {
@@ -52,6 +90,17 @@ function clampString(value: unknown, maxLen: number): string {
 
 function clampTrimmed(value: unknown, maxLen: number): string {
   return String(value ?? '').trim().slice(0, maxLen);
+}
+
+function validateRichHtmlSize(raw: unknown, label: string): string {
+  const html = String(raw ?? '');
+  const utf8Bytes = new TextEncoder().encode(html).length;
+  if (html.length > 750000 || utf8Bytes > MAX_RICH_HTML_BYTES) {
+    throw new Error(
+      `${label} supera el límite de 700 KB de la base de datos en la nube. Reduce el tamaño o cantidad de imágenes incrustadas.`,
+    );
+  }
+  return html;
 }
 
 function toIsoString(val: unknown): string {
@@ -141,6 +190,7 @@ function mapContactDoc(data: DocumentData, docId: string): ClientUser {
       ? data.folderIds.map((x) => String(x)).filter(Boolean)
       : [],
     status: normalizeStatus(data.status),
+    excluded: Boolean(data.excluded),
     notes: String(data.notes ?? ''),
     surveyId: typeof data.surveyId === 'string' ? data.surveyId : null,
     createdAt: toIsoString(data.createdAt),
@@ -275,12 +325,56 @@ function mapAuditDoc(data: DocumentData, docId: string): AuditLogEntry {
   };
 }
 
+function mapCampaignDoc(data: DocumentData, docId: string): CampaignRecord {
+  const rawStatus = String(data.status ?? 'completada');
+  const status: CampaignStatus =
+    rawStatus === 'en_curso' ||
+    rawStatus === 'pausada' ||
+    rawStatus === 'cancelada'
+      ? rawStatus
+      : 'completada';
+  return {
+    id: String(data.id ?? docId),
+    templateId: String(data.templateId ?? ''),
+    templateName: String(data.templateName ?? ''),
+    signatureId: typeof data.signatureId === 'string' ? data.signatureId : null,
+    signatureName:
+      typeof data.signatureName === 'string' ? data.signatureName : null,
+    folderIds: normalizeFolderIds(data.folderIds),
+    folderNames: Array.isArray(data.folderNames)
+      ? data.folderNames.map((x) => clampString(x, 120)).slice(0, 50)
+      : [],
+    userIds: Array.isArray(data.userIds)
+      ? data.userIds
+          .map((x) => String(x).trim())
+          .filter((id) => Boolean(id) && ID_PATTERN.test(id) && id.length <= 128)
+          .slice(0, 200)
+      : [],
+    includeSubfolders: data.includeSubfolders !== false,
+    attachmentNames: Array.isArray(data.attachmentNames)
+      ? data.attachmentNames.map((x) => clampString(x, 200)).slice(0, 10)
+      : [],
+    senderEmail: String(data.senderEmail ?? ''),
+    totalRecipients: Math.max(0, Number(data.totalRecipients ?? 0)),
+    sentCount: Math.max(0, Number(data.sentCount ?? 0)),
+    errorCount: Math.max(0, Number(data.errorCount ?? 0)),
+    inTransitCount: Math.max(0, Number(data.inTransitCount ?? 0)),
+    skippedExcludedCount: Math.max(0, Number(data.skippedExcludedCount ?? 0)),
+    status,
+    startedAt: String(data.startedAt ?? toIsoString(data.createdAt)),
+    completedAt: typeof data.completedAt === 'string' ? data.completedAt : null,
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
 export interface WorkspaceSnapshot {
   folders: Folder[];
   users: ClientUser[];
   templates: EmailTemplate[];
   signatures: EmailSignature[];
   surveys: SurveyLink[];
+  campaigns: CampaignRecord[];
   auditLogs: AuditLogEntry[];
 }
 
@@ -291,6 +385,7 @@ export function getCachedWorkspaceData(): WorkspaceSnapshot {
     templates: cachedTemplates,
     signatures: cachedSignatures,
     surveys: cachedSurveys,
+    campaigns: cachedCampaigns,
     auditLogs: cachedAuditLogs,
   };
 }
@@ -305,34 +400,44 @@ export function subscribeWorkspaceData(
   let templatesLoaded = false;
   let signaturesLoaded = false;
   let surveysLoaded = false;
+  let campaignsLoaded = false;
   let auditLoaded = false;
+  let hasEmittedInitial = false;
+
+  workspaceListeners.add(onUpdate);
 
   const emitIfReady = () => {
     if (
-      foldersLoaded &&
-      contactsLoaded &&
-      templatesLoaded &&
-      signaturesLoaded &&
-      surveysLoaded &&
-      auditLoaded
+      hasEmittedInitial ||
+      (foldersLoaded &&
+        contactsLoaded &&
+        templatesLoaded &&
+        signaturesLoaded &&
+        surveysLoaded &&
+        campaignsLoaded &&
+        auditLoaded)
     ) {
-      onUpdate({
-        folders: cachedFolders,
-        users: cachedUsers,
-        templates: cachedTemplates,
-        signatures: cachedSignatures,
-        surveys: cachedSurveys,
-        auditLogs: cachedAuditLogs,
-      });
+      hasEmittedInitial = true;
+      emitWorkspaceSnapshot();
     }
   };
 
-  const handleErr = (err: unknown, path: string) => {
+  // Safety fallback so a slow/blocked single collection never freezes the workspace
+  const initialFallbackTimer = setTimeout(() => {
+    if (!hasEmittedInitial) {
+      hasEmittedInitial = true;
+      emitWorkspaceSnapshot();
+    }
+  }, 2500);
+
+  const handleErr = (err: unknown, path: string, markLoaded: () => void) => {
+    markLoaded();
     try {
       handleFirestoreError(err, OperationType.LIST, path);
     } catch (wrapped) {
       onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
     }
+    emitIfReady();
   };
 
   const unsubFolders = onSnapshot(
@@ -344,7 +449,7 @@ export function subscribeWorkspaceData(
       foldersLoaded = true;
       emitIfReady();
     },
-    (err) => handleErr(err, 'folders'),
+    (err) => handleErr(err, 'folders', () => (foldersLoaded = true)),
   );
 
   const unsubContacts = onSnapshot(
@@ -356,7 +461,7 @@ export function subscribeWorkspaceData(
       contactsLoaded = true;
       emitIfReady();
     },
-    (err) => handleErr(err, 'contacts'),
+    (err) => handleErr(err, 'contacts', () => (contactsLoaded = true)),
   );
 
   const unsubTemplates = onSnapshot(
@@ -368,7 +473,7 @@ export function subscribeWorkspaceData(
       templatesLoaded = true;
       emitIfReady();
     },
-    (err) => handleErr(err, 'templates'),
+    (err) => handleErr(err, 'templates', () => (templatesLoaded = true)),
   );
 
   const unsubSignatures = onSnapshot(
@@ -380,7 +485,7 @@ export function subscribeWorkspaceData(
       signaturesLoaded = true;
       emitIfReady();
     },
-    (err) => handleErr(err, 'signatures'),
+    (err) => handleErr(err, 'signatures', () => (signaturesLoaded = true)),
   );
 
   const unsubSurveys = onSnapshot(
@@ -392,7 +497,19 @@ export function subscribeWorkspaceData(
       surveysLoaded = true;
       emitIfReady();
     },
-    (err) => handleErr(err, 'surveys'),
+    (err) => handleErr(err, 'surveys', () => (surveysLoaded = true)),
+  );
+
+  const unsubCampaigns = onSnapshot(
+    query(collection(db, 'campaigns'), where('ownerId', '==', ownerId)),
+    (snap) => {
+      cachedCampaigns = snap.docs
+        .map((d) => mapCampaignDoc(d.data(), d.id))
+        .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+      campaignsLoaded = true;
+      emitIfReady();
+    },
+    (err) => handleErr(err, 'campaigns', () => (campaignsLoaded = true)),
   );
 
   const unsubAudit = onSnapshot(
@@ -404,21 +521,25 @@ export function subscribeWorkspaceData(
       auditLoaded = true;
       emitIfReady();
     },
-    (err) => handleErr(err, 'auditLogs'),
+    (err) => handleErr(err, 'auditLogs', () => (auditLoaded = true)),
   );
 
   return () => {
+    clearTimeout(initialFallbackTimer);
+    workspaceListeners.delete(onUpdate);
     unsubFolders();
     unsubContacts();
     unsubTemplates();
     unsubSignatures();
     unsubSurveys();
+    unsubCampaigns();
     unsubAudit();
     cachedFolders = [];
     cachedUsers = [];
     cachedTemplates = [];
     cachedSignatures = [];
     cachedSurveys = [];
+    cachedCampaigns = [];
     cachedAuditLogs = [];
     pendingAuditSaveIds.clear();
   };
@@ -463,7 +584,7 @@ export async function createFolderDoc(
     handleFirestoreError(err, OperationType.CREATE, path);
   }
 
-  return {
+  const created: Folder = {
     id,
     name,
     description,
@@ -472,6 +593,11 @@ export async function createFolderDoc(
     createdAt: nowIso,
     updatedAt: nowIso,
   };
+  cachedFolders = upsertById(cachedFolders, created, (a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+  emitWorkspaceSnapshot();
+  return created;
 }
 
 export async function updateFolderDoc(
@@ -480,18 +606,16 @@ export async function updateFolderDoc(
 ): Promise<Folder> {
   requireUid();
   const existing = cachedFolders.find((f) => f.id === id);
-  if (!existing) {
-    throw new Error('Carpeta no encontrada.');
-  }
+  const nowIso = new Date().toISOString();
 
   const updates: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
 
-  let nextName = existing.name;
-  let nextDescription = existing.description;
-  let nextParentId = existing.parentId;
-  let nextAccentColor = existing.accentColor;
+  let nextName = existing?.name ?? '';
+  let nextDescription = existing?.description ?? '';
+  let nextParentId = existing?.parentId ?? null;
+  let nextAccentColor = existing?.accentColor ?? '#1D4ED8';
 
   if (payload.name !== undefined) {
     const trimmed = clampTrimmed(payload.name, 120);
@@ -526,14 +650,20 @@ export async function updateFolderDoc(
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 
-  return {
-    ...existing,
+  const updated: Folder = {
+    id,
     name: nextName,
     description: nextDescription,
     parentId: nextParentId,
     accentColor: nextAccentColor,
-    updatedAt: new Date().toISOString(),
+    createdAt: existing?.createdAt ?? nowIso,
+    updatedAt: nowIso,
   };
+  cachedFolders = upsertById(cachedFolders, updated, (a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+  emitWorkspaceSnapshot();
+  return updated;
 }
 
 export async function deleteFolderDoc(
@@ -590,6 +720,16 @@ export async function deleteFolderDoc(
     handleFirestoreError(err, OperationType.DELETE, path);
   }
 
+  cachedFolders = cachedFolders
+    .filter((f) => f.id !== targetId)
+    .map((f) => (f.parentId === targetId ? { ...f, parentId: null } : f));
+  cachedUsers = cachedUsers.map((u) =>
+    u.folderIds.includes(targetId)
+      ? { ...u, folderIds: u.folderIds.filter((fid) => fid !== targetId) }
+      : u,
+  );
+  emitWorkspaceSnapshot();
+
   return { deleted: true };
 }
 
@@ -618,6 +758,7 @@ export async function createContactDoc(
   const customField2 = clampTrimmed(payload.customField2, 250);
   const customField3 = clampTrimmed(payload.customField3, 250);
   const status = normalizeStatus(payload.status);
+  const excluded = Boolean(payload.excluded);
   const notes = clampTrimmed(payload.notes, 1000);
   const nowIso = new Date().toISOString();
 
@@ -641,6 +782,7 @@ export async function createContactDoc(
       customField3,
       folderIds,
       status,
+      excluded,
       notes,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -649,7 +791,7 @@ export async function createContactDoc(
     handleFirestoreError(err, OperationType.CREATE, path);
   }
 
-  return {
+  const created: ClientUser = {
     id,
     fullName,
     email,
@@ -666,10 +808,16 @@ export async function createContactDoc(
     customField3,
     folderIds,
     status,
+    excluded,
     notes,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
+  cachedUsers = upsertById(cachedUsers, created, (a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+  emitWorkspaceSnapshot();
+  return created;
 }
 
 export async function updateContactDoc(
@@ -678,15 +826,36 @@ export async function updateContactDoc(
 ): Promise<ClientUser> {
   requireUid();
   const existing = cachedUsers.find((u) => u.id === id);
-  if (!existing) {
-    throw new Error('Contacto no encontrado.');
-  }
+  const nowIso = new Date().toISOString();
 
   const updates: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
 
-  const next: ClientUser = { ...existing, updatedAt: new Date().toISOString() };
+  const next: ClientUser = existing
+    ? { ...existing, updatedAt: nowIso }
+    : {
+        id,
+        fullName: '',
+        email: '',
+        company: '',
+        phone: '',
+        role: '',
+        department: '',
+        city: '',
+        country: '',
+        address: '',
+        documentId: '',
+        customField1: '',
+        customField2: '',
+        customField3: '',
+        folderIds: [],
+        status: 'activo',
+        excluded: false,
+        notes: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
 
   if (payload.fullName !== undefined) {
     next.fullName = clampString(payload.fullName, 160);
@@ -749,6 +918,10 @@ export async function updateContactDoc(
     next.status = normalizeStatus(payload.status);
     updates.status = next.status;
   }
+  if (payload.excluded !== undefined) {
+    next.excluded = Boolean(payload.excluded);
+    updates.excluded = next.excluded;
+  }
   if (payload.notes !== undefined) {
     next.notes = clampString(payload.notes, 1000);
     updates.notes = next.notes;
@@ -761,6 +934,10 @@ export async function updateContactDoc(
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 
+  cachedUsers = upsertById(cachedUsers, next, (a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+  emitWorkspaceSnapshot();
   return next;
 }
 
@@ -774,6 +951,8 @@ export async function deleteContactDoc(
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
+  cachedUsers = cachedUsers.filter((u) => u.id !== id);
+  emitWorkspaceSnapshot();
   return { deleted: true };
 }
 
@@ -846,6 +1025,7 @@ export async function bulkImportContactsDocs(
       customField3: clampTrimmed(row.customField3, 250),
       folderIds: resolvedFolders,
       status: normalizeStatus(row.status),
+      excluded: Boolean(row.excluded),
       notes: clampTrimmed(row.notes, 1000),
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -875,6 +1055,7 @@ export async function bulkImportContactsDocs(
           customField3: u.customField3,
           folderIds: u.folderIds,
           status: u.status,
+          excluded: Boolean(u.excluded),
           notes: u.notes,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -885,6 +1066,13 @@ export async function bulkImportContactsDocs(
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, 'contacts');
   }
+
+  for (const u of created) {
+    cachedUsers = upsertById(cachedUsers, u, (a, b) =>
+      a.createdAt.localeCompare(b.createdAt),
+    );
+  }
+  emitWorkspaceSnapshot();
 
   return { importedCount: created.length, users: created };
 }
@@ -902,21 +1090,26 @@ export async function assignContactsToFoldersDocs(
   const validFolderIds = new Set(cachedFolders.map((f) => f.id));
   const cleanTargetIds = normalizeFolderIds(folderIds, validFolderIds);
   const targets = cachedUsers.filter((u) => userIds.includes(u.id));
+  const nextFolderMap = new Map<string, string[]>();
+
+  for (const user of targets) {
+    const nextFolderIds =
+      mode === 'add'
+        ? normalizeFolderIds(
+            [...user.folderIds, ...cleanTargetIds],
+            validFolderIds,
+          )
+        : [...cleanTargetIds];
+    nextFolderMap.set(user.id, nextFolderIds);
+  }
 
   try {
     for (let i = 0; i < targets.length; i += 400) {
       const chunk = targets.slice(i, i + 400);
       const batch = writeBatch(db);
       for (const user of chunk) {
-        const nextFolderIds =
-          mode === 'add'
-            ? normalizeFolderIds(
-                [...user.folderIds, ...cleanTargetIds],
-                validFolderIds,
-              )
-            : [...cleanTargetIds];
         batch.update(doc(db, 'contacts', user.id), {
-          folderIds: nextFolderIds,
+          folderIds: nextFolderMap.get(user.id) ?? [],
           updatedAt: serverTimestamp(),
         });
       }
@@ -925,6 +1118,14 @@ export async function assignContactsToFoldersDocs(
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, 'contacts');
   }
+
+  const nowIso = new Date().toISOString();
+  cachedUsers = cachedUsers.map((u) =>
+    nextFolderMap.has(u.id)
+      ? { ...u, folderIds: nextFolderMap.get(u.id) ?? [], updatedAt: nowIso }
+      : u,
+  );
+  emitWorkspaceSnapshot();
 
   return { updated: targets.length };
 }
@@ -950,7 +1151,160 @@ export async function bulkDeleteContactsDocs(
     handleFirestoreError(err, OperationType.DELETE, 'contacts');
   }
 
+  const deletedSet = new Set(userIds);
+  cachedUsers = cachedUsers.filter((u) => !deletedSet.has(u.id));
+  emitWorkspaceSnapshot();
+
   return { deletedCount: userIds.length };
+}
+
+export async function bulkSetContactsExcludedDocs(
+  userIds: string[],
+  excluded: boolean,
+): Promise<{ updatedCount: number }> {
+  requireUid();
+  if (!Array.isArray(userIds) || userIds.length === 0) {
+    throw new Error('Debes seleccionar al menos un contacto.');
+  }
+
+  const targets = cachedUsers.filter(
+    (u) => userIds.includes(u.id) && Boolean(u.excluded) !== excluded,
+  );
+  if (targets.length === 0) {
+    return { updatedCount: 0 };
+  }
+
+  try {
+    for (let i = 0; i < targets.length; i += 400) {
+      const chunk = targets.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const user of chunk) {
+        batch.update(doc(db, 'contacts', user.id), {
+          excluded,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'contacts');
+  }
+
+  const targetIds = new Set(targets.map((t) => t.id));
+  const nowIso = new Date().toISOString();
+  cachedUsers = cachedUsers.map((u) =>
+    targetIds.has(u.id) ? { ...u, excluded, updatedAt: nowIso } : u,
+  );
+  emitWorkspaceSnapshot();
+
+  return { updatedCount: targets.length };
+}
+
+export async function mergeDuplicateContactsDocs(
+  primaryId: string,
+  mergedPatch: Partial<ClientUser>,
+  duplicateIdsToDelete: string[],
+): Promise<{ mergedCount: number }> {
+  requireUid();
+  const primary = cachedUsers.find((u) => u.id === primaryId);
+  if (!primary) {
+    throw new Error('Contacto principal no encontrado.');
+  }
+  const cleanDeleteIds = duplicateIdsToDelete.filter((id) => id !== primaryId);
+  const validFolderIds = new Set(cachedFolders.map((f) => f.id));
+  const nowIso = new Date().toISOString();
+  const nextPrimary: ClientUser = { ...primary, updatedAt: nowIso };
+
+  const updates: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (mergedPatch.fullName !== undefined) {
+    nextPrimary.fullName = clampString(mergedPatch.fullName, 160);
+    updates.fullName = nextPrimary.fullName;
+  }
+  if (mergedPatch.email !== undefined) {
+    nextPrimary.email = clampTrimmed(mergedPatch.email, 254);
+    updates.email = nextPrimary.email;
+  }
+  if (mergedPatch.company !== undefined) {
+    nextPrimary.company = clampString(mergedPatch.company, 160);
+    updates.company = nextPrimary.company;
+  }
+  if (mergedPatch.phone !== undefined) {
+    nextPrimary.phone = clampString(mergedPatch.phone, 60);
+    updates.phone = nextPrimary.phone;
+  }
+  if (mergedPatch.role !== undefined) {
+    nextPrimary.role = clampString(mergedPatch.role, 120);
+    updates.role = nextPrimary.role;
+  }
+  if (mergedPatch.department !== undefined) {
+    nextPrimary.department = clampString(mergedPatch.department, 120);
+    updates.department = nextPrimary.department;
+  }
+  if (mergedPatch.city !== undefined) {
+    nextPrimary.city = clampString(mergedPatch.city, 120);
+    updates.city = nextPrimary.city;
+  }
+  if (mergedPatch.country !== undefined) {
+    nextPrimary.country = clampString(mergedPatch.country, 120);
+    updates.country = nextPrimary.country;
+  }
+  if (mergedPatch.address !== undefined) {
+    nextPrimary.address = clampString(mergedPatch.address, 260);
+    updates.address = nextPrimary.address;
+  }
+  if (mergedPatch.documentId !== undefined) {
+    nextPrimary.documentId = clampString(mergedPatch.documentId, 100);
+    updates.documentId = nextPrimary.documentId;
+  }
+  if (mergedPatch.customField1 !== undefined) {
+    nextPrimary.customField1 = clampString(mergedPatch.customField1, 250);
+    updates.customField1 = nextPrimary.customField1;
+  }
+  if (mergedPatch.customField2 !== undefined) {
+    nextPrimary.customField2 = clampString(mergedPatch.customField2, 250);
+    updates.customField2 = nextPrimary.customField2;
+  }
+  if (mergedPatch.customField3 !== undefined) {
+    nextPrimary.customField3 = clampString(mergedPatch.customField3, 250);
+    updates.customField3 = nextPrimary.customField3;
+  }
+  if (mergedPatch.folderIds !== undefined) {
+    nextPrimary.folderIds = normalizeFolderIds(
+      mergedPatch.folderIds,
+      validFolderIds,
+    );
+    updates.folderIds = nextPrimary.folderIds;
+  }
+  if (mergedPatch.excluded !== undefined) {
+    nextPrimary.excluded = Boolean(mergedPatch.excluded);
+    updates.excluded = nextPrimary.excluded;
+  }
+  if (mergedPatch.notes !== undefined) {
+    nextPrimary.notes = clampString(mergedPatch.notes, 1000);
+    updates.notes = nextPrimary.notes;
+  }
+
+  const deletedBatchIds = cleanDeleteIds.slice(0, 390);
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'contacts', primaryId), updates);
+    for (const delId of deletedBatchIds) {
+      batch.delete(doc(db, 'contacts', delId));
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `contacts/${primaryId}`);
+  }
+
+  const deletedSet = new Set(deletedBatchIds);
+  cachedUsers = cachedUsers
+    .filter((u) => !deletedSet.has(u.id))
+    .map((u) => (u.id === primaryId ? nextPrimary : u));
+  emitWorkspaceSnapshot();
+
+  return { mergedCount: cleanDeleteIds.length };
 }
 
 // --- TEMPLATES CRUD ---
@@ -960,7 +1314,7 @@ export async function createTemplateDoc(
   const ownerId = requireUid();
   const name = clampTrimmed(payload.name, 160);
   const subject = clampTrimmed(payload.subject, 300);
-  const body = clampString(payload.body, 750000);
+  const body = validateRichHtmlSize(payload.body, 'La plantilla');
 
   if (!name) {
     throw new Error('Debes asignar un nombre a la plantilla.');
@@ -990,7 +1344,7 @@ export async function createTemplateDoc(
     handleFirestoreError(err, OperationType.CREATE, path);
   }
 
-  return {
+  const created: EmailTemplate = {
     id,
     name,
     subject,
@@ -998,6 +1352,11 @@ export async function createTemplateDoc(
     createdAt: nowIso,
     updatedAt: nowIso,
   };
+  cachedTemplates = upsertById(cachedTemplates, created, (a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+  emitWorkspaceSnapshot();
+  return created;
 }
 
 export async function updateTemplateDoc(
@@ -1006,17 +1365,21 @@ export async function updateTemplateDoc(
 ): Promise<EmailTemplate> {
   requireUid();
   const existing = cachedTemplates.find((t) => t.id === id);
-  if (!existing) {
-    throw new Error('Plantilla no encontrada.');
-  }
+  const nowIso = new Date().toISOString();
 
   const updates: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
-  const next: EmailTemplate = {
-    ...existing,
-    updatedAt: new Date().toISOString(),
-  };
+  const next: EmailTemplate = existing
+    ? { ...existing, updatedAt: nowIso }
+    : {
+        id,
+        name: '',
+        subject: '',
+        body: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
 
   if (payload.name !== undefined) {
     const trimmed = clampTrimmed(payload.name, 160);
@@ -1033,7 +1396,7 @@ export async function updateTemplateDoc(
     }
   }
   if (payload.body !== undefined) {
-    next.body = clampString(payload.body, 750000);
+    next.body = validateRichHtmlSize(payload.body, 'La plantilla');
     updates.body = next.body;
   }
 
@@ -1044,6 +1407,10 @@ export async function updateTemplateDoc(
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 
+  cachedTemplates = upsertById(cachedTemplates, next, (a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+  emitWorkspaceSnapshot();
   return next;
 }
 
@@ -1057,6 +1424,8 @@ export async function deleteTemplateDoc(
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
+  cachedTemplates = cachedTemplates.filter((t) => t.id !== id);
+  emitWorkspaceSnapshot();
   return { deleted: true };
 }
 
@@ -1066,7 +1435,7 @@ export async function createSignatureDoc(
 ): Promise<EmailSignature> {
   const ownerId = requireUid();
   const name = clampTrimmed(payload.name, 160);
-  const body = clampString(payload.body, 750000);
+  const body = validateRichHtmlSize(payload.body, 'La firma');
   const isDefault = Boolean(payload.isDefault);
 
   if (!name) {
@@ -1116,7 +1485,7 @@ export async function createSignatureDoc(
     handleFirestoreError(err, OperationType.CREATE, path);
   }
 
-  return {
+  const created: EmailSignature = {
     id,
     name,
     body,
@@ -1124,6 +1493,16 @@ export async function createSignatureDoc(
     createdAt: nowIso,
     updatedAt: nowIso,
   };
+  if (isDefault) {
+    cachedSignatures = cachedSignatures.map((s) =>
+      s.isDefault ? { ...s, isDefault: false, updatedAt: nowIso } : s,
+    );
+  }
+  cachedSignatures = upsertById(cachedSignatures, created, (a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+  emitWorkspaceSnapshot();
+  return created;
 }
 
 export async function updateSignatureDoc(
@@ -1132,17 +1511,21 @@ export async function updateSignatureDoc(
 ): Promise<EmailSignature> {
   requireUid();
   const existing = cachedSignatures.find((s) => s.id === id);
-  if (!existing) {
-    throw new Error('Firma no encontrada.');
-  }
+  const nowIso = new Date().toISOString();
 
   const updates: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
-  const next: EmailSignature = {
-    ...existing,
-    updatedAt: new Date().toISOString(),
-  };
+  const next: EmailSignature = existing
+    ? { ...existing, updatedAt: nowIso }
+    : {
+        id,
+        name: '',
+        body: '',
+        isDefault: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
 
   if (payload.name !== undefined) {
     const trimmed = clampTrimmed(payload.name, 160);
@@ -1152,7 +1535,7 @@ export async function updateSignatureDoc(
     }
   }
   if (payload.body !== undefined) {
-    next.body = clampString(payload.body, 750000);
+    next.body = validateRichHtmlSize(payload.body, 'La firma');
     updates.body = next.body;
   }
   if (payload.isDefault !== undefined) {
@@ -1181,6 +1564,17 @@ export async function updateSignatureDoc(
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 
+  if (payload.isDefault === true) {
+    cachedSignatures = cachedSignatures.map((other) =>
+      other.id !== id && other.isDefault
+        ? { ...other, isDefault: false, updatedAt: nowIso }
+        : other,
+    );
+  }
+  cachedSignatures = upsertById(cachedSignatures, next, (a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+  emitWorkspaceSnapshot();
   return next;
 }
 
@@ -1194,6 +1588,7 @@ export async function setActiveSignatureDoc(
 
   const batch = writeBatch(db);
   let hasChanges = false;
+  const nowIso = new Date().toISOString();
 
   for (const sig of cachedSignatures) {
     const shouldBeDefault = signatureId !== null && sig.id === signatureId;
@@ -1213,6 +1608,13 @@ export async function setActiveSignatureDoc(
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     }
+    cachedSignatures = cachedSignatures.map((sig) => {
+      const shouldBeDefault = signatureId !== null && sig.id === signatureId;
+      return sig.isDefault !== shouldBeDefault
+        ? { ...sig, isDefault: shouldBeDefault, updatedAt: nowIso }
+        : sig;
+    });
+    emitWorkspaceSnapshot();
   }
 
   return { activeSignatureId: signatureId };
@@ -1228,6 +1630,202 @@ export async function deleteSignatureDoc(
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
+  cachedSignatures = cachedSignatures.filter((s) => s.id !== id);
+  emitWorkspaceSnapshot();
+  return { deleted: true };
+}
+
+// --- CAMPAIGNS HISTORY CRUD ---
+export async function createCampaignDoc(payload: {
+  id: string;
+  templateId: string;
+  templateName: string;
+  signatureId: string | null;
+  signatureName: string | null;
+  folderIds: string[];
+  folderNames: string[];
+  userIds: string[];
+  includeSubfolders: boolean;
+  attachmentNames: string[];
+  senderEmail: string;
+  totalRecipients: number;
+  skippedExcludedCount: number;
+  startedAt: string;
+}): Promise<CampaignRecord> {
+  const ownerId = requireUid();
+  const safeId = clampTrimmed(payload.id, 128);
+  if (!safeId || !ID_PATTERN.test(safeId)) {
+    throw new Error('ID de campaña inválido.');
+  }
+
+  const validFolderIds = new Set(cachedFolders.map((f) => f.id));
+  const folderIds = normalizeFolderIds(payload.folderIds, validFolderIds);
+  const folderNames = payload.folderNames
+    .map((n) => clampTrimmed(n, 120))
+    .filter(Boolean)
+    .slice(0, 50);
+  const userIds = payload.userIds
+    .map((uid) => String(uid).trim())
+    .filter((uid) => Boolean(uid) && ID_PATTERN.test(uid) && uid.length <= 128)
+    .slice(0, 200);
+  const attachmentNames = payload.attachmentNames
+    .map((n) => clampTrimmed(n, 200))
+    .filter(Boolean)
+    .slice(0, 10);
+
+  const templateId = clampTrimmed(payload.templateId || 'PLT-000', 128) || 'PLT-000';
+  const templateName = clampString(payload.templateName, 160);
+  const signatureId =
+    payload.signatureId && ID_PATTERN.test(payload.signatureId)
+      ? clampTrimmed(payload.signatureId, 128)
+      : null;
+  const signatureName =
+    payload.signatureName !== null
+      ? clampString(payload.signatureName, 160)
+      : null;
+  const senderEmail = clampTrimmed(payload.senderEmail, 254);
+  const totalRecipients = Math.max(
+    0,
+    Math.min(100000, Math.trunc(payload.totalRecipients || 0)),
+  );
+  const skippedExcludedCount = Math.max(
+    0,
+    Math.min(100000, Math.trunc(payload.skippedExcludedCount || 0)),
+  );
+  const startedAt = clampTrimmed(
+    payload.startedAt || new Date().toISOString(),
+    64,
+  );
+  const nowIso = new Date().toISOString();
+  const path = `campaigns/${safeId}`;
+
+  try {
+    await setDoc(doc(db, 'campaigns', safeId), {
+      id: safeId,
+      ownerId,
+      templateId,
+      templateName,
+      signatureId,
+      signatureName,
+      folderIds,
+      folderNames,
+      userIds,
+      includeSubfolders: Boolean(payload.includeSubfolders),
+      attachmentNames,
+      senderEmail,
+      totalRecipients,
+      sentCount: 0,
+      errorCount: 0,
+      inTransitCount: 0,
+      skippedExcludedCount,
+      status: 'en_curso',
+      startedAt,
+      completedAt: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+
+  const created: CampaignRecord = {
+    id: safeId,
+    templateId,
+    templateName,
+    signatureId,
+    signatureName,
+    folderIds,
+    folderNames,
+    userIds,
+    includeSubfolders: Boolean(payload.includeSubfolders),
+    attachmentNames,
+    senderEmail,
+    totalRecipients,
+    sentCount: 0,
+    errorCount: 0,
+    inTransitCount: 0,
+    skippedExcludedCount,
+    status: 'en_curso',
+    startedAt,
+    completedAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  cachedCampaigns = upsertById(cachedCampaigns, created, (a, b) =>
+    b.startedAt.localeCompare(a.startedAt),
+  );
+  emitWorkspaceSnapshot();
+  return created;
+}
+
+export async function updateCampaignProgressDoc(
+  campaignId: string,
+  payload: {
+    sentCount: number;
+    errorCount: number;
+    inTransitCount: number;
+    status: CampaignStatus;
+    completedAt: string | null;
+  },
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !auth.currentUser?.emailVerified) return;
+  if (!campaignId || !ID_PATTERN.test(campaignId)) return;
+  if (!cachedCampaigns.some((c) => c.id === campaignId)) return;
+
+  const sentCount = Math.max(0, Math.min(100000, Math.trunc(payload.sentCount)));
+  const errorCount = Math.max(0, Math.min(100000, Math.trunc(payload.errorCount)));
+  const inTransitCount = Math.max(
+    0,
+    Math.min(100000, Math.trunc(payload.inTransitCount)),
+  );
+  const completedAt = payload.completedAt
+    ? clampTrimmed(payload.completedAt, 64)
+    : null;
+
+  const path = `campaigns/${campaignId}`;
+  try {
+    await updateDoc(doc(db, 'campaigns', campaignId), {
+      sentCount,
+      errorCount,
+      inTransitCount,
+      status: payload.status,
+      completedAt,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+
+  const nowIso = new Date().toISOString();
+  cachedCampaigns = cachedCampaigns.map((c) =>
+    c.id === campaignId
+      ? {
+          ...c,
+          sentCount,
+          errorCount,
+          inTransitCount,
+          status: payload.status,
+          completedAt,
+          updatedAt: nowIso,
+        }
+      : c,
+  );
+  emitWorkspaceSnapshot();
+}
+
+export async function deleteCampaignDoc(
+  id: string,
+): Promise<{ deleted: boolean }> {
+  requireUid();
+  const path = `campaigns/${id}`;
+  try {
+    await deleteDoc(doc(db, 'campaigns', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+  cachedCampaigns = cachedCampaigns.filter((c) => c.id !== id);
+  emitWorkspaceSnapshot();
   return { deleted: true };
 }
 
@@ -1374,7 +1972,7 @@ export async function createSurveyDoc(payload: {
     handleFirestoreError(err, OperationType.CREATE, path);
   }
 
-  return {
+  const created: SurveyLink = {
     id,
     title,
     description,
@@ -1388,6 +1986,11 @@ export async function createSurveyDoc(payload: {
     createdAt: nowIso,
     updatedAt: nowIso,
   };
+  cachedSurveys = upsertById(cachedSurveys, created, (a, b) =>
+    b.createdAt.localeCompare(a.createdAt),
+  );
+  emitWorkspaceSnapshot();
+  return created;
 }
 
 export async function updateSurveyDoc(
@@ -1405,17 +2008,27 @@ export async function updateSurveyDoc(
 ): Promise<SurveyLink> {
   requireUid();
   const existing = cachedSurveys.find((s) => s.id === id);
-  if (!existing) {
-    throw new Error('Encuesta no encontrada.');
-  }
+  const nowIso = new Date().toISOString();
 
   const updates: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
-  const next: SurveyLink = {
-    ...existing,
-    updatedAt: new Date().toISOString(),
-  };
+  const next: SurveyLink = existing
+    ? { ...existing, updatedAt: nowIso }
+    : {
+        id,
+        title: 'Encuesta',
+        description: '',
+        fields: ['fullName', 'email'],
+        requiredFields: ['email'],
+        folderIds: [],
+        isActive: true,
+        maxUses: 0,
+        usesCount: 0,
+        expiresAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
 
   if (payload.title !== undefined) {
     const trimmed = clampTrimmed(payload.title, 160);
@@ -1476,6 +2089,10 @@ export async function updateSurveyDoc(
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 
+  cachedSurveys = upsertById(cachedSurveys, next, (a, b) =>
+    b.createdAt.localeCompare(a.createdAt),
+  );
+  emitWorkspaceSnapshot();
   return next;
 }
 
@@ -1487,5 +2104,7 @@ export async function deleteSurveyDoc(id: string): Promise<{ deleted: boolean }>
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
+  cachedSurveys = cachedSurveys.filter((s) => s.id !== id);
+  emitWorkspaceSnapshot();
   return { deleted: true };
 }

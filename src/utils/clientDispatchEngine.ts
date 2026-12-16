@@ -3,6 +3,7 @@ import type {
   AuditLogEntry,
   ClientUser,
   DispatchJob,
+  EmailAttachment,
   EmailSignature,
   EmailTemplate,
   Folder,
@@ -111,35 +112,23 @@ function wrapBase64Lines(b64: string): string {
   return b64.replace(/.{1,76}/g, '$&\r\n').trimEnd();
 }
 
-function buildRawGmailMimeMessage(params: {
-  to: string;
-  subject: string;
-  body: string;
-  fromEmail?: string | null;
-}): string {
-  const html = isHtmlBody(params.body);
-
-  const headers: string[] = ['MIME-Version: 1.0'];
-  if (params.fromEmail && params.fromEmail.trim()) {
-    headers.push(`From: ${params.fromEmail.trim()}`);
-  }
-  headers.push(`To: ${params.to.trim()}`);
-  headers.push(`Subject: ${encodeMimeHeader(params.subject || '(Sin asunto)')}`);
+function buildMimeBodySection(body: string): {
+  contentTypeHeader: string;
+  transferEncodingHeader?: string;
+  sectionBody: string;
+} {
+  const html = isHtmlBody(body);
 
   if (html) {
-    const { cleanedHtml, inlineImages } = extractInlineImagesForMime(
-      params.body ?? '',
-    );
+    const { cleanedHtml, inlineImages } = extractInlineImagesForMime(body ?? '');
 
     if (inlineImages.length > 0) {
-      const boundary = `----=_EmailULEP_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-      headers.push(`Content-Type: multipart/related; boundary="${boundary}"`);
-
+      const relatedBoundary = `----=_EmailULEP_Rel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
       const parts: string[] = [];
       const htmlPartBody = wrapBase64Lines(utf8ToBase64(cleanedHtml));
       parts.push(
         [
-          `--${boundary}`,
+          `--${relatedBoundary}`,
           'Content-Type: text/html; charset="UTF-8"',
           'Content-Transfer-Encoding: base64',
           '',
@@ -151,7 +140,7 @@ function buildRawGmailMimeMessage(params: {
         const fileName = `imagen-${idx + 1}.${img.ext}`;
         parts.push(
           [
-            `--${boundary}`,
+            `--${relatedBoundary}`,
             `Content-Type: ${img.mimeType}; name="${fileName}"`,
             'Content-Transfer-Encoding: base64',
             `Content-ID: <${img.cid}>`,
@@ -162,22 +151,86 @@ function buildRawGmailMimeMessage(params: {
         );
       });
 
-      const mime = `${headers.join('\r\n')}\r\n\r\n${parts.join('\r\n')}\r\n--${boundary}--`;
-      return utf8ToBase64Url(mime);
+      return {
+        contentTypeHeader: `Content-Type: multipart/related; boundary="${relatedBoundary}"`,
+        sectionBody: `${parts.join('\r\n')}\r\n--${relatedBoundary}--`,
+      };
     }
 
-    headers.push('Content-Type: text/html; charset="UTF-8"');
-    headers.push('Content-Transfer-Encoding: base64');
-    const wrappedBody = wrapBase64Lines(utf8ToBase64(cleanedHtml));
-    const mime = `${headers.join('\r\n')}\r\n\r\n${wrappedBody}`;
+    return {
+      contentTypeHeader: 'Content-Type: text/html; charset="UTF-8"',
+      transferEncodingHeader: 'Content-Transfer-Encoding: base64',
+      sectionBody: wrapBase64Lines(utf8ToBase64(cleanedHtml)),
+    };
+  }
+
+  return {
+    contentTypeHeader: 'Content-Type: text/plain; charset="UTF-8"',
+    transferEncodingHeader: 'Content-Transfer-Encoding: base64',
+    sectionBody: wrapBase64Lines(utf8ToBase64(body ?? '')),
+  };
+}
+
+function buildRawGmailMimeMessage(params: {
+  to: string;
+  subject: string;
+  body: string;
+  fromEmail?: string | null;
+  attachments?: EmailAttachment[];
+}): string {
+  const headers: string[] = ['MIME-Version: 1.0'];
+  if (params.fromEmail && params.fromEmail.trim()) {
+    headers.push(`From: ${params.fromEmail.trim()}`);
+  }
+  headers.push(`To: ${params.to.trim()}`);
+  headers.push(`Subject: ${encodeMimeHeader(params.subject || '(Sin asunto)')}`);
+
+  const bodySection = buildMimeBodySection(params.body ?? '');
+  const attachments = (params.attachments ?? []).filter(
+    (att) => att && att.base64Data && att.name,
+  );
+
+  if (attachments.length === 0) {
+    headers.push(bodySection.contentTypeHeader);
+    if (bodySection.transferEncodingHeader) {
+      headers.push(bodySection.transferEncodingHeader);
+    }
+    const mime = `${headers.join('\r\n')}\r\n\r\n${bodySection.sectionBody}`;
     return utf8ToBase64Url(mime);
   }
 
-  headers.push('Content-Type: text/plain; charset="UTF-8"');
-  headers.push('Content-Transfer-Encoding: base64');
-  const wrappedBody = wrapBase64Lines(utf8ToBase64(params.body ?? ''));
-  const mime = `${headers.join('\r\n')}\r\n\r\n${wrappedBody}`;
+  const mixedBoundary = `----=_EmailULEP_Mix_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  headers.push(`Content-Type: multipart/mixed; boundary="${mixedBoundary}"`);
 
+  const mixedParts: string[] = [];
+
+  // Part 1: Message body (plain text, HTML, or multipart/related with CID inline images)
+  const firstPartHeaders = [`--${mixedBoundary}`, bodySection.contentTypeHeader];
+  if (bodySection.transferEncodingHeader) {
+    firstPartHeaders.push(bodySection.transferEncodingHeader);
+  }
+  mixedParts.push(`${firstPartHeaders.join('\r\n')}\r\n\r\n${bodySection.sectionBody}`);
+
+  // Parts 2..N: Binary file attachments
+  for (const att of attachments) {
+    const encodedName = encodeMimeHeader(att.name.replace(/["\r\n]/g, '_'));
+    const safeMime = (att.mimeType || 'application/octet-stream').replace(
+      /[\r\n;]/g,
+      '',
+    );
+    mixedParts.push(
+      [
+        `--${mixedBoundary}`,
+        `Content-Type: ${safeMime}; name="${encodedName}"`,
+        'Content-Transfer-Encoding: base64',
+        `Content-Disposition: attachment; filename="${encodedName}"`,
+        '',
+        wrapBase64Lines(att.base64Data.replace(/\s+/g, '')),
+      ].join('\r\n'),
+    );
+  }
+
+  const mime = `${headers.join('\r\n')}\r\n\r\n${mixedParts.join('\r\n')}\r\n--${mixedBoundary}--`;
   return utf8ToBase64Url(mime);
 }
 
@@ -187,6 +240,7 @@ export async function sendEmailViaBrowserGmail(params: {
   subject: string;
   body: string;
   fromEmail?: string | null;
+  attachments?: EmailAttachment[];
 }): Promise<GmailSendResult> {
   if (!params.accessToken || !params.accessToken.trim()) {
     return {
@@ -203,6 +257,7 @@ export async function sendEmailViaBrowserGmail(params: {
     subject: params.subject,
     body: params.body,
     fromEmail: params.fromEmail,
+    attachments: params.attachments,
   });
 
   try {
@@ -395,6 +450,7 @@ class ClientDispatchEngine {
     attempt: number,
     folders: Array<{ id: string; name: string }>,
     signature?: EmailSignature | null,
+    attachments?: EmailAttachment[],
   ): DispatchJob {
     const assignedNames = user.folderIds
       .map((fid) => folders.find((f) => f.id === fid)?.name)
@@ -415,6 +471,7 @@ class ClientDispatchEngine {
       templateId: template.id,
       templateName: template.name,
       signatureId: signature?.id ?? null,
+      attachments: attachments && attachments.length > 0 ? attachments : undefined,
       resolvedSubject: resolveTemplateText(template.subject, user, false),
       resolvedBody: resolveTemplateText(fullBodyTemplate, user, false),
       status: 'pendiente',
@@ -438,7 +495,8 @@ class ClientDispatchEngine {
     folders: Folder[];
     template: EmailTemplate | null;
     signature?: EmailSignature | null;
-  }): { campaignId: string; totalQueued: number } {
+    attachments?: EmailAttachment[];
+  }): { campaignId: string; totalQueued: number; skippedExcludedCount: number } {
     this.setSessionAuth(params.accessToken, params.senderEmail);
     if (!this.activeAccessToken) {
       throw new Error(
@@ -446,7 +504,7 @@ class ClientDispatchEngine {
       );
     }
 
-    const { template, users, folders, signature = null } = params;
+    const { template, users, folders, signature = null, attachments = [] } = params;
     if (!template) {
       throw new Error('La plantilla seleccionada no existe.');
     }
@@ -456,20 +514,27 @@ class ClientDispatchEngine {
       : new Set(params.folderIds);
 
     const selectedUsersMap = new Map<string, ClientUser>();
+    let skippedExcludedCount = 0;
     for (const user of users) {
       const inSelectedUsers = params.userIds.includes(user.id);
       const inSelectedFolder = user.folderIds.some((fid) =>
         folderIdSet.has(fid),
       );
       if (inSelectedUsers || inSelectedFolder) {
-        selectedUsersMap.set(user.id, user);
+        if (user.excluded) {
+          skippedExcludedCount += 1;
+        } else {
+          selectedUsersMap.set(user.id, user);
+        }
       }
     }
 
     const recipients = Array.from(selectedUsersMap.values());
     if (recipients.length === 0) {
       throw new Error(
-        'Selecciona al menos un destinatario o carpeta con contactos.',
+        skippedExcludedCount > 0
+          ? 'Todos los destinatarios seleccionados están marcados como "No enviar" (excluidos).'
+          : 'Selecciona al menos un destinatario o carpeta con contactos.',
       );
     }
 
@@ -513,6 +578,7 @@ class ClientDispatchEngine {
         1,
         folders,
         signature,
+        attachments,
       ),
     );
 
@@ -534,7 +600,11 @@ class ClientDispatchEngine {
     this.emit();
     this.scheduleNext();
 
-    return { campaignId, totalQueued: newJobs.length };
+    return {
+      campaignId,
+      totalQueued: newJobs.length,
+      skippedExcludedCount,
+    };
   }
 
   public retryJobs(
@@ -802,6 +872,7 @@ class ClientDispatchEngine {
       subject: job.resolvedSubject,
       body: job.resolvedBody,
       fromEmail: this.activeSenderEmail,
+      attachments: job.attachments,
     });
 
     if (sendRes.ok) {

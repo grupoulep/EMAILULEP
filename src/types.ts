@@ -73,8 +73,43 @@ export interface ClientUser {
   customField3: string;
   folderIds: string[];
   status: ClientStatus;
+  excluded?: boolean;
   notes: string;
   surveyId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EmailAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  base64Data: string;
+}
+
+export type CampaignStatus = 'en_curso' | 'completada' | 'pausada' | 'cancelada';
+
+export interface CampaignRecord {
+  id: string;
+  templateId: string;
+  templateName: string;
+  signatureId: string | null;
+  signatureName: string | null;
+  folderIds: string[];
+  folderNames: string[];
+  userIds: string[];
+  includeSubfolders: boolean;
+  attachmentNames: string[];
+  senderEmail: string;
+  totalRecipients: number;
+  sentCount: number;
+  errorCount: number;
+  inTransitCount: number;
+  skippedExcludedCount: number;
+  status: CampaignStatus;
+  startedAt: string;
+  completedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -142,6 +177,7 @@ export interface DispatchJob {
   templateId: string;
   templateName: string;
   signatureId?: string | null;
+  attachments?: EmailAttachment[];
   resolvedSubject: string;
   resolvedBody: string;
   status: DispatchItemStatus;

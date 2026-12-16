@@ -1,5 +1,5 @@
 import type { User } from 'firebase/auth';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ConnectionPanel } from './components/ConnectionPanel';
 import { FoldersPanel } from './components/FoldersPanel';
 import {
@@ -26,9 +26,11 @@ import type {
 } from './types';
 import { api } from './utils/api';
 import { clientDispatchEngine } from './utils/clientDispatchEngine';
+import { formatUserFriendlyFirestoreError } from './utils/firebase';
 import {
   persistAuditLogs,
   subscribeWorkspaceData,
+  updateCampaignProgressDoc,
   type WorkspaceSnapshot,
 } from './utils/firestoreDb';
 import {
@@ -38,6 +40,7 @@ import {
 } from './utils/gmailAuth';
 import {
   dismissSaveStatus,
+  hasPendingCloudWrites,
   subscribeSaveStatus,
   type SaveStatusSnapshot,
 } from './utils/saveStatus';
@@ -130,12 +133,25 @@ function MainWorkspace() {
     return subscribeSaveStatus(setSaveStatus);
   }, []);
 
+  // Warn before closing/reloading if a cloud write is still syncing
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasPendingCloudWrites()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, []);
+
   // Google Gmail client-side session (access token kept strictly in memory)
   const [gmailAccount, setGmailAccount] = useState<GmailAccountInfo | null>(
     null,
   );
   const [gmailToken, setGmailToken] = useState<string | null>(null);
   const [isConnectingGmail, setIsConnectingGmail] = useState(false);
+  const lastCampaignSyncKeyRef = useRef<string>('');
 
   const notify = useCallback(
     (message: string, tone: 'success' | 'error' | 'info' = 'info') => {
@@ -197,10 +213,14 @@ function MainWorkspace() {
     }
   }, [notify]);
 
-  // Subscribe to persistent workspace data once authenticated
+  const authUid = authUser?.uid ?? null;
+  const hasWorkspaceDataRef = useRef(false);
+  hasWorkspaceDataRef.current = Boolean(workspaceData);
+
+  // Subscribe to persistent workspace data keyed by primitive UID so reconnecting Gmail never tears down listeners or wipes cache
   useEffect(() => {
     if (!authReady) return;
-    if (!authUser) {
+    if (!authUid) {
       setWorkspaceData(null);
       setLoadError(null);
       return;
@@ -208,32 +228,82 @@ function MainWorkspace() {
 
     setLoadError(null);
     const unsubscribe = subscribeWorkspaceData(
-      authUser.uid,
+      authUid,
       (snapshot) => {
         setWorkspaceData(snapshot);
         setLoadError(null);
       },
       (err) => {
-        setLoadError(
-          err.message || 'No se pudo cargar la información de tu cuenta.',
+        const friendly = formatUserFriendlyFirestoreError(
+          err,
+          'No se pudo sincronizar la información de tu cuenta con la nube.',
         );
+        setLoadError(friendly);
+        if (hasWorkspaceDataRef.current) {
+          notify(friendly, 'error');
+        }
       },
     );
 
     return () => unsubscribe();
-  }, [authReady, authUser]);
+  }, [authReady, authUid, notify]);
 
-  // Subscribe to live client dispatch queue events and persist completed audit logs
+  // Subscribe to live client dispatch queue events and persist completed audit logs & campaign metrics
   useEffect(() => {
-    if (!authUser) return;
+    if (!authUid) return;
     return clientDispatchEngine.subscribe(({ queue, auditLogs }) => {
       setQueueState(queue);
       if (auditLogs.length > 0) {
         setSessionAuditLogs(auditLogs);
         void persistAuditLogs(auditLogs).catch(() => {});
       }
+
+      if (queue.activeCampaignId && queue.jobs.length > 0) {
+        const sentCount = queue.jobs.filter(
+          (j) => j.status === 'entregado',
+        ).length;
+        const errorCount = queue.jobs.filter(
+          (j) => j.status === 'error',
+        ).length;
+        const inTransitCount = queue.jobs.filter(
+          (j) => j.status === 'en_transito',
+        ).length;
+        const pendingCount = queue.jobs.filter(
+          (j) => j.status === 'pendiente' || j.status === 'enviando',
+        ).length;
+        const processedCount = sentCount + errorCount + inTransitCount;
+
+        const status = queue.isPaused
+          ? 'pausada'
+          : queue.isRunning
+            ? 'en_curso'
+            : pendingCount > 0
+              ? 'cancelada'
+              : 'completada';
+        const isTerminal = status === 'completada' || status === 'cancelada';
+
+        // Persist on terminal state, pause, or every 5 completed jobs to keep Firestore writes low
+        const shouldSync =
+          isTerminal ||
+          status === 'pausada' ||
+          (processedCount > 0 && processedCount % 5 === 0);
+
+        if (shouldSync) {
+          const syncKey = `${queue.activeCampaignId}:${sentCount}:${errorCount}:${inTransitCount}:${status}`;
+          if (lastCampaignSyncKeyRef.current !== syncKey) {
+            lastCampaignSyncKeyRef.current = syncKey;
+            void updateCampaignProgressDoc(queue.activeCampaignId, {
+              sentCount,
+              errorCount,
+              inTransitCount,
+              status,
+              completedAt: isTerminal ? new Date().toISOString() : null,
+            }).catch(() => {});
+          }
+        }
+      }
     });
-  }, [authUser]);
+  }, [authUid]);
 
   // Initial auth hydration skeleton
   if (!authReady) {
@@ -346,7 +416,7 @@ function MainWorkspace() {
             No se pudo cargar tu espacio de trabajo
           </h1>
           <p className="text-[13px] text-[#475569]">
-            Verifica tu conexión e intenta nuevamente.
+            {loadError || 'Verifica tu conexión e intenta nuevamente.'}
           </p>
           <button
             type="button"
@@ -475,6 +545,9 @@ function MainWorkspace() {
             signatures={workspaceData.signatures}
             users={workspaceData.users}
             senderAccount={senderAccount}
+            gmailAccount={gmailAccount}
+            gmailToken={gmailToken}
+            onConnectGmail={handleConnectGmail}
             onGoToSignatures={() => setActiveSection('firmas')}
             onNotify={notify}
           />
@@ -495,6 +568,7 @@ function MainWorkspace() {
             folders={workspaceData.folders}
             templates={workspaceData.templates}
             signatures={workspaceData.signatures}
+            campaigns={workspaceData.campaigns}
             queue={queueState}
             auditLogs={mergedAuditLogs}
             preselectedFolderId={sendFolderPreselect}

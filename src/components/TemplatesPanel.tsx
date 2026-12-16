@@ -56,6 +56,7 @@ import {
   Printer,
   Reply,
   Search,
+  Send,
   Shapes,
   Smartphone,
   Star,
@@ -69,6 +70,7 @@ import type {
   GmailAccountInfo,
 } from '../types';
 import { api } from '../utils/api';
+import { formatUserFriendlyFirestoreError } from '../utils/firebase';
 import {
   buildImageHtml,
   compressImageFileToDataUrl,
@@ -88,6 +90,7 @@ import {
   ImageInsertPopover,
   ObjectsInsertPopover,
 } from './TemplateInsertMenus';
+import { TestEmailModal } from './TestEmailModal';
 
 type TemplateViewMode = 'editor' | 'code' | 'preview';
 type OpenDropdown =
@@ -323,6 +326,9 @@ interface TemplatesPanelProps {
   signatures?: EmailSignature[];
   users: ClientUser[];
   senderAccount?: GmailAccountInfo | null;
+  gmailAccount?: GmailAccountInfo | null;
+  gmailToken?: string | null;
+  onConnectGmail?: () => Promise<void>;
   onGoToSignatures?: () => void;
   onNotify: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
@@ -332,6 +338,9 @@ export function TemplatesPanel({
   signatures = [],
   users,
   senderAccount = null,
+  gmailAccount = null,
+  gmailToken = null,
+  onConnectGmail,
   onGoToSignatures,
   onNotify,
 }: TemplatesPanelProps) {
@@ -352,6 +361,7 @@ export function TemplatesPanel({
   const [previewReplyMode, setPreviewReplyMode] = useState<
     'reply' | 'forward' | null
   >(null);
+  const [testModalOpen, setTestModalOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
   // Collapsible layout panels
@@ -385,10 +395,13 @@ export function TemplatesPanel({
 
   const codeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const visualEditorRef = useRef<HTMLDivElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const subjectInputRef = useRef<HTMLInputElement | null>(null);
   const replaceImgInputRef = useRef<HTMLInputElement | null>(null);
   const savedRangeRef = useRef<Range | null>(null);
   const toolbarWrapRef = useRef<HTMLDivElement | null>(null);
   const lastSyncedTemplateIdRef = useRef<string | null>(null);
+  const justCreatedIdRef = useRef<string | null>(null);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isAutoSavingRef = useRef(false);
 
@@ -414,7 +427,7 @@ export function TemplatesPanel({
     [templates, selectedId],
   );
 
-  // Sync fields ONLY when switching to a different template (prevents cursor reset during auto-save)
+  // Sync fields ONLY when switching to a different template, protecting newly created IDs from race resets
   useEffect(() => {
     if (selectedId === '__new__') {
       if (lastSyncedTemplateIdRef.current !== '__new__') {
@@ -433,6 +446,9 @@ export function TemplatesPanel({
 
     const found = templates.find((t) => t.id === selectedId);
     if (found) {
+      if (justCreatedIdRef.current === found.id) {
+        justCreatedIdRef.current = null;
+      }
       if (lastSyncedTemplateIdRef.current !== found.id) {
         lastSyncedTemplateIdRef.current = found.id;
         setOpenDropdown(null);
@@ -445,6 +461,9 @@ export function TemplatesPanel({
           );
         }
       }
+    } else if (justCreatedIdRef.current === selectedId) {
+      // Newly created template waiting for parent state prop to reflect it — never wipe editor
+      return;
     } else if (templates.length > 0) {
       setSelectedId(templates[0].id);
     } else {
@@ -502,9 +521,10 @@ export function TemplatesPanel({
         }
       } catch (err) {
         onNotify(
-          err instanceof Error
-            ? err.message
-            : 'No se pudo cambiar la firma activa.',
+          formatUserFriendlyFirestoreError(
+            err,
+            'No se pudo cambiar la firma activa.',
+          ),
           'error',
         );
       }
@@ -962,9 +982,28 @@ export function TemplatesPanel({
     setViewMode(nextMode);
   };
 
+  const latestStateRef = useRef({
+    selectedId,
+    name,
+    subject,
+    body,
+    viewMode,
+    isDirty,
+  });
+  latestStateRef.current = {
+    selectedId,
+    name,
+    subject,
+    body,
+    viewMode,
+    isDirty,
+  };
+
   const performSave = useCallback(
     async (silent = false) => {
-      if (!name.trim() || !subject.trim()) return;
+      const trimmedName = name.trim();
+      const trimmedSubject = subject.trim();
+      if (!trimmedName || !trimmedSubject) return;
       if (isAutoSavingRef.current) return;
 
       const latestBody =
@@ -977,37 +1016,37 @@ export function TemplatesPanel({
       try {
         if (selectedId === '__new__') {
           const created = await api.createTemplate({
-            name: name.trim(),
-            subject: subject.trim(),
+            name: trimmedName,
+            subject: trimmedSubject,
             body: latestBody,
           });
+          justCreatedIdRef.current = created.id;
           lastSyncedTemplateIdRef.current = created.id;
           setSelectedId(created.id);
           if (!silent) {
             onNotify(
-              `Plantilla "${created.name}" (${created.id}) guardada y disponible para envío.`,
+              `Plantilla "${created.name}" (${created.id}) guardada en la nube y disponible para envío.`,
               'success',
             );
           }
         } else {
           const updated = await api.updateTemplate(selectedId, {
-            name: name.trim(),
-            subject: subject.trim(),
+            name: trimmedName,
+            subject: trimmedSubject,
             body: latestBody,
           });
           if (!silent) {
-            onNotify(`Plantilla "${updated.name}" actualizada.`, 'success');
+            onNotify(`Plantilla "${updated.name}" actualizada en la nube.`, 'success');
           }
         }
       } catch (err) {
-        if (!silent) {
-          onNotify(
-            err instanceof Error
-              ? err.message
-              : 'No se pudo guardar la plantilla.',
-            'error',
-          );
-        }
+        onNotify(
+          formatUserFriendlyFirestoreError(
+            err,
+            'No se pudo guardar la plantilla en la nube.',
+          ),
+          'error',
+        );
       } finally {
         isAutoSavingRef.current = false;
         setIsSaving(false);
@@ -1015,6 +1054,52 @@ export function TemplatesPanel({
     },
     [name, subject, body, viewMode, selectedId, onNotify],
   );
+
+  const flushPendingSave = useCallback(() => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const snap = latestStateRef.current;
+    const trimmedName = snap.name.trim();
+    const trimmedSubject = snap.subject.trim();
+    if (!snap.isDirty || !trimmedName || !trimmedSubject || isAutoSavingRef.current) {
+      return;
+    }
+
+    const latestBody =
+      snap.viewMode === 'editor' && visualEditorRef.current
+        ? visualEditorRef.current.innerHTML
+        : snap.body;
+
+    isAutoSavingRef.current = true;
+    const op =
+      snap.selectedId === '__new__'
+        ? api.createTemplate({
+            name: trimmedName,
+            subject: trimmedSubject,
+            body: latestBody,
+          })
+        : api.updateTemplate(snap.selectedId, {
+            name: trimmedName,
+            subject: trimmedSubject,
+            body: latestBody,
+          });
+
+    void op
+      .catch((err) => {
+        onNotify(
+          formatUserFriendlyFirestoreError(
+            err,
+            'No se pudo guardar la plantilla en la nube.',
+          ),
+          'error',
+        );
+      })
+      .finally(() => {
+        isAutoSavingRef.current = false;
+      });
+  }, [onNotify]);
 
   // Automatic debounced save whenever name, subject, or body changes
   useEffect(() => {
@@ -1037,6 +1122,19 @@ export function TemplatesPanel({
     };
   }, [isDirty, name, subject, body, performSave]);
 
+  // Flush unsaved edits when leaving the Templates section
+  useEffect(() => {
+    return () => {
+      flushPendingSave();
+    };
+  }, [flushPendingSave]);
+
+  const handleSelectTemplate = (nextId: string | '__new__') => {
+    if (nextId === selectedId) return;
+    flushPendingSave();
+    setSelectedId(nextId);
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (autoSaveTimerRef.current) {
@@ -1045,6 +1143,7 @@ export function TemplatesPanel({
     }
     if (!name.trim()) {
       setMetaOpen(true);
+      requestAnimationFrame(() => nameInputRef.current?.focus());
       onNotify(
         'Debes asignar un nombre a la plantilla antes de guardarla.',
         'error',
@@ -1053,6 +1152,7 @@ export function TemplatesPanel({
     }
     if (!subject.trim()) {
       setMetaOpen(true);
+      requestAnimationFrame(() => subjectInputRef.current?.focus());
       onNotify('Escribe el asunto del correo electrónico.', 'error');
       return;
     }
@@ -1067,11 +1167,12 @@ export function TemplatesPanel({
         subject: activeTemplate.subject,
         body: activeTemplate.body,
       });
+      justCreatedIdRef.current = copy.id;
       setSelectedId(copy.id);
       onNotify(`Plantilla duplicada como "${copy.name}".`, 'success');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al duplicar plantilla.',
+        formatUserFriendlyFirestoreError(err, 'Error al duplicar plantilla.'),
         'error',
       );
     }
@@ -1086,7 +1187,7 @@ export function TemplatesPanel({
       onNotify(`Plantilla "${activeTemplate.name}" eliminada.`, 'info');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al eliminar plantilla.',
+        formatUserFriendlyFirestoreError(err, 'Error al eliminar plantilla.'),
         'error',
       );
     }
@@ -1129,7 +1230,7 @@ export function TemplatesPanel({
             <select
               aria-label="Seleccionar plantilla guardada"
               value={selectedId}
-              onChange={(e) => setSelectedId(e.target.value)}
+              onChange={(e) => handleSelectTemplate(e.target.value)}
               className="h-9 max-w-[260px] px-2.5 text-[13px] font-medium bg-white border border-[#CBD5E1] rounded-lg text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
             >
               {selectedId === '__new__' && (
@@ -1147,7 +1248,7 @@ export function TemplatesPanel({
         <button
           type="button"
           onClick={() => {
-            setSelectedId('__new__');
+            handleSelectTemplate('__new__');
             setMetaOpen(true);
             setViewMode('editor');
           }}
@@ -1194,7 +1295,7 @@ export function TemplatesPanel({
                     <button
                       key={tpl.id}
                       type="button"
-                      onClick={() => setSelectedId(tpl.id)}
+                      onClick={() => handleSelectTemplate(tpl.id)}
                       className={`w-full text-left px-3 py-2.5 rounded-lg transition-colors border bg-white ${
                         active
                           ? 'border-[#0F172A]'
@@ -1278,7 +1379,17 @@ export function TemplatesPanel({
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTestModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-[12px] font-medium text-[#1D4ED8] bg-white border border-[#93C5FD] rounded-lg hover:bg-[#EFF6FF] whitespace-nowrap shrink-0"
+                  title="Enviar un correo de prueba real a tu bandeja de Gmail"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Enviar prueba
+                </button>
+
                 {activeTemplate && (
                   <>
                     <button
@@ -1354,6 +1465,7 @@ export function TemplatesPanel({
                           Nombre de la plantilla
                         </label>
                         <input
+                          ref={nameInputRef}
                           id="tpl-name"
                           type="text"
                           required
@@ -1372,6 +1484,7 @@ export function TemplatesPanel({
                           Asunto del correo
                         </label>
                         <input
+                          ref={subjectInputRef}
                           id="tpl-subject"
                           type="text"
                           required
@@ -1381,6 +1494,13 @@ export function TemplatesPanel({
                           className="w-full h-9 px-3 text-[13px] bg-white border border-[#CBD5E1] rounded-lg text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
                         />
                       </div>
+                      {selectedId === '__new__' &&
+                        Boolean(body.trim()) &&
+                        (!name.trim() || !subject.trim()) && (
+                          <p className="md:col-span-2 text-[11px] font-medium text-[#B45309]">
+                            Completa el nombre y el asunto arriba para guardar esta plantilla automáticamente en la nube.
+                          </p>
+                        )}
                     </div>
                   )}
                 </div>
@@ -3034,6 +3154,22 @@ export function TemplatesPanel({
           </form>
         </div>
       </div>
+
+      {testModalOpen && (
+        <TestEmailModal
+          templateName={name || activeTemplate?.name || 'Plantilla sin título'}
+          subject={subject}
+          body={body}
+          signature={activeSignature}
+          users={users}
+          initialSampleUserId={previewUserId}
+          gmailAccount={gmailAccount}
+          gmailToken={gmailToken}
+          onConnectGmail={onConnectGmail}
+          onClose={() => setTestModalOpen(false)}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 }

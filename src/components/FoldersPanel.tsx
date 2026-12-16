@@ -19,6 +19,7 @@ import {
 import type { ClientUser, Folder } from '../types';
 import { api } from '../utils/api';
 import { exportUsersToExcel } from '../utils/excel';
+import { formatUserFriendlyFirestoreError } from '../utils/firebase';
 import { MultiFolderSelect } from './MultiFolderSelect';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -68,6 +69,22 @@ export function FoldersPanel({
   const [editDescription, setEditDescription] = useState('');
   const [editParentId, setEditParentId] = useState('');
   const [editColor, setEditColor] = useState(ACCENT_SWATCHES[0].hex);
+  const folderEditTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const folderEditRef = useRef<{
+    isEditingFolder: boolean;
+    selectedFolder: Folder | null;
+    editName: string;
+    editDescription: string;
+    editParentId: string;
+    editColor: string;
+  }>({
+    isEditingFolder: false,
+    selectedFolder: null,
+    editName: '',
+    editDescription: '',
+    editParentId: '',
+    editColor: ACCENT_SWATCHES[0].hex,
+  });
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -182,12 +199,21 @@ export function FoldersPanel({
       onNotify(`Carpeta "${created.name}" creada.`, 'success');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'No se pudo crear la carpeta.',
+        formatUserFriendlyFirestoreError(err, 'No se pudo crear la carpeta.'),
         'error',
       );
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  folderEditRef.current = {
+    isEditingFolder,
+    selectedFolder,
+    editName,
+    editDescription,
+    editParentId,
+    editColor,
   };
 
   const beginEditFolder = () => {
@@ -216,7 +242,11 @@ export function FoldersPanel({
 
     if (!changed) return;
 
-    const timer = setTimeout(() => {
+    if (folderEditTimerRef.current) {
+      clearTimeout(folderEditTimerRef.current);
+    }
+    folderEditTimerRef.current = setTimeout(() => {
+      folderEditTimerRef.current = null;
       void api
         .updateFolder(selectedFolder.id, {
           name: trimmedName,
@@ -224,10 +254,23 @@ export function FoldersPanel({
           parentId: normalizedParent,
           accentColor: editColor,
         })
-        .catch(() => {});
+        .catch((err) => {
+          onNotify(
+            formatUserFriendlyFirestoreError(
+              err,
+              'No se pudo guardar la carpeta en la nube.',
+            ),
+            'error',
+          );
+        });
     }, 800);
 
-    return () => clearTimeout(timer);
+    return () => {
+      if (folderEditTimerRef.current) {
+        clearTimeout(folderEditTimerRef.current);
+        folderEditTimerRef.current = null;
+      }
+    };
   }, [
     isEditingFolder,
     selectedFolder,
@@ -235,11 +278,55 @@ export function FoldersPanel({
     editDescription,
     editParentId,
     editColor,
+    onNotify,
   ]);
+
+  // Flush any pending folder edit if user leaves the section before 800ms
+  useEffect(() => {
+    return () => {
+      if (folderEditTimerRef.current) {
+        clearTimeout(folderEditTimerRef.current);
+        folderEditTimerRef.current = null;
+      }
+      const state = folderEditRef.current;
+      if (!state.isEditingFolder || !state.selectedFolder) return;
+      const trimmedName = state.editName.trim();
+      if (!trimmedName) return;
+      const trimmedDesc = state.editDescription.trim();
+      const normalizedParent = state.editParentId || null;
+      const changed =
+        trimmedName !== state.selectedFolder.name ||
+        trimmedDesc !== state.selectedFolder.description ||
+        normalizedParent !== state.selectedFolder.parentId ||
+        state.editColor !== state.selectedFolder.accentColor;
+      if (!changed) return;
+
+      void api
+        .updateFolder(state.selectedFolder.id, {
+          name: trimmedName,
+          description: trimmedDesc,
+          parentId: normalizedParent,
+          accentColor: state.editColor,
+        })
+        .catch((err) => {
+          onNotify(
+            formatUserFriendlyFirestoreError(
+              err,
+              'No se pudo guardar la carpeta en la nube.',
+            ),
+            'error',
+          );
+        });
+    };
+  }, [onNotify]);
 
   const handleSaveFolderEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedFolder || !editName.trim()) return;
+    if (folderEditTimerRef.current) {
+      clearTimeout(folderEditTimerRef.current);
+      folderEditTimerRef.current = null;
+    }
     try {
       await api.updateFolder(selectedFolder.id, {
         name: editName.trim(),
@@ -248,10 +335,13 @@ export function FoldersPanel({
         accentColor: editColor,
       });
       setIsEditingFolder(false);
-      onNotify('Carpeta actualizada.', 'success');
+      onNotify('Carpeta actualizada en la nube.', 'success');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'No se pudo actualizar.',
+        formatUserFriendlyFirestoreError(
+          err,
+          'No se pudo actualizar la carpeta.',
+        ),
         'error',
       );
     }
@@ -267,7 +357,7 @@ export function FoldersPanel({
       onNotify(`Carpeta "${selectedFolder.name}" eliminada.`, 'info');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al eliminar carpeta.',
+        formatUserFriendlyFirestoreError(err, 'Error al eliminar carpeta.'),
         'error',
       );
     }
@@ -281,7 +371,7 @@ export function FoldersPanel({
       await api.updateUser(userId, { folderIds: nextFolderIds });
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al actualizar carpetas.',
+        formatUserFriendlyFirestoreError(err, 'Error al actualizar carpetas.'),
         'error',
       );
     }

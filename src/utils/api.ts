@@ -1,5 +1,6 @@
 import type {
   ClientUser,
+  EmailAttachment,
   EmailSignature,
   EmailTemplate,
   Folder,
@@ -13,17 +14,21 @@ import {
   assignContactsToFoldersDocs,
   bulkDeleteContactsDocs,
   bulkImportContactsDocs,
+  bulkSetContactsExcludedDocs,
+  createCampaignDoc,
   createContactDoc,
   createFolderDoc,
   createSignatureDoc,
   createSurveyDoc,
   createTemplateDoc,
+  deleteCampaignDoc,
   deleteContactDoc,
   deleteFolderDoc,
   deleteSignatureDoc,
   deleteSurveyDoc,
   deleteTemplateDoc,
   getCachedWorkspaceData,
+  mergeDuplicateContactsDocs,
   setActiveSignatureDoc,
   updateContactDoc,
   updateFolderDoc,
@@ -79,6 +84,34 @@ export const api = {
       saved: 'Cambios guardados',
       error: 'No se pudieron eliminar los registros',
     }),
+  setUsersExcluded: (userIds: string[], excluded: boolean) =>
+    trackSave(() => bulkSetContactsExcludedDocs(userIds, excluded), {
+      saving: excluded
+        ? 'Marcando como No enviar...'
+        : 'Reactivando envíos...',
+      saved: excluded
+        ? 'Contactos añadidos a lista de excluidos'
+        : 'Contactos reactivados para envío',
+      error: 'No se pudo actualizar la lista de excluidos',
+    }),
+  mergeDuplicateContacts: (
+    primaryId: string,
+    mergedPatch: Partial<ClientUser>,
+    duplicateIdsToDelete: string[],
+  ) =>
+    trackSave(
+      () =>
+        mergeDuplicateContactsDocs(
+          primaryId,
+          mergedPatch,
+          duplicateIdsToDelete,
+        ),
+      {
+        saving: 'Fusionando duplicados...',
+        saved: 'Duplicados fusionados y limpiados',
+        error: 'No se pudieron fusionar los duplicados',
+      },
+    ),
 
   // Folders (Persisted in Cloud Firestore)
   createFolder: (payload: Partial<Folder>) =>
@@ -188,6 +221,13 @@ export const api = {
       error: 'No se pudo eliminar la encuesta',
     }),
 
+  deleteCampaign: (id: string) =>
+    trackSave(() => deleteCampaignDoc(id), {
+      saving: 'Eliminando campaña del historial...',
+      saved: 'Campaña eliminada',
+      error: 'No se pudo eliminar la campaña',
+    }),
+
   // Dispatch Engine (100% browser-native Gmail API dispatch — works on GitHub Pages & locally)
   startDispatch: async (
     payload: {
@@ -195,11 +235,16 @@ export const api = {
       folderIds: string[];
       templateId: string;
       signatureId?: string | null;
+      attachments?: EmailAttachment[];
       includeSubfolders?: boolean;
       senderEmail?: string | null;
     },
     accessToken: string,
-  ): Promise<{ campaignId: string; totalQueued: number }> => {
+  ): Promise<{
+    campaignId: string;
+    totalQueued: number;
+    skippedExcludedCount: number;
+  }> => {
     const cached = getCachedWorkspaceData();
     const template =
       cached.templates.find((t) => t.id === payload.templateId) ?? null;
@@ -209,14 +254,43 @@ export const api = {
         : payload.signatureId
           ? cached.signatures.find((s) => s.id === payload.signatureId) ?? null
           : null;
-    return clientDispatchEngine.startCampaign({
+    const result = clientDispatchEngine.startCampaign({
       ...payload,
       accessToken,
       users: cached.users,
       folders: cached.folders,
       template,
       signature,
+      attachments: payload.attachments,
     });
+
+    if (template) {
+      const folderNames = payload.folderIds
+        .map((fid) => cached.folders.find((f) => f.id === fid)?.name)
+        .filter((n): n is string => Boolean(n));
+      try {
+        await createCampaignDoc({
+          id: result.campaignId,
+          templateId: template.id,
+          templateName: template.name,
+          signatureId: signature?.id ?? null,
+          signatureName: signature?.name ?? null,
+          folderIds: payload.folderIds,
+          folderNames,
+          userIds: payload.userIds,
+          includeSubfolders: payload.includeSubfolders !== false,
+          attachmentNames: (payload.attachments ?? []).map((a) => a.name),
+          senderEmail: payload.senderEmail ?? '',
+          totalRecipients: result.totalQueued,
+          skippedExcludedCount: result.skippedExcludedCount,
+          startedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        console.error('No se pudo registrar el historial de campaña:', err);
+      }
+    }
+
+    return result;
   },
   retryJobs: async (
     jobIds: string[] | undefined,
@@ -256,6 +330,7 @@ export const api = {
       subject: string;
       body: string;
       senderEmail?: string | null;
+      attachments?: EmailAttachment[];
     },
     accessToken: string,
   ): Promise<{ ok: boolean; messageId: string }> => {
@@ -273,6 +348,7 @@ export const api = {
         String(payload.body ?? '').trim() ||
         'Correo de verificación enviado correctamente desde la cuenta conectada.',
       fromEmail: payload.senderEmail,
+      attachments: payload.attachments,
     });
 
     if (!result.ok) {

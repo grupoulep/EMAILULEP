@@ -135,6 +135,10 @@
           "type": "string",
           "enum": ["activo", "pendiente", "inactivo"]
         },
+        "excluded": {
+          "type": "boolean",
+          "description": "Indica si el contacto está en la lista de excluidos (No enviar)."
+        },
         "notes": {
           "type": "string",
           "maxLength": 1000
@@ -444,6 +448,126 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "Campaign": {
+      "title": "Campaign",
+      "description": "Historial agrupado de cada campaña de envío masivo con configuración y métricas.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "templateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "templateName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "signatureId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional signature ID used in this campaign or null."
+        },
+        "signatureName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Optional signature display name or null."
+        },
+        "folderIds": {
+          "type": "array",
+          "description": "Bounded list of selected folder IDs (max 50)."
+        },
+        "folderNames": {
+          "type": "array",
+          "description": "Bounded list of folder display names (max 50)."
+        },
+        "userIds": {
+          "type": "array",
+          "description": "Bounded list of individually selected user IDs (max 200)."
+        },
+        "includeSubfolders": {
+          "type": "boolean"
+        },
+        "attachmentNames": {
+          "type": "array",
+          "description": "Bounded list of attached filenames included in this campaign (max 10)."
+        },
+        "senderEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "totalRecipients": {
+          "type": "integer"
+        },
+        "sentCount": {
+          "type": "integer"
+        },
+        "errorCount": {
+          "type": "integer"
+        },
+        "inTransitCount": {
+          "type": "integer"
+        },
+        "skippedExcludedCount": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["en_curso", "completada", "pausada", "cancelada"]
+        },
+        "startedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "completedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "templateId",
+        "templateName",
+        "signatureId",
+        "signatureName",
+        "folderIds",
+        "folderNames",
+        "userIds",
+        "includeSubfolders",
+        "attachmentNames",
+        "senderEmail",
+        "totalRecipients",
+        "sentCount",
+        "errorCount",
+        "inTransitCount",
+        "skippedExcludedCount",
+        "status",
+        "startedAt",
+        "completedAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -466,6 +590,10 @@
     "/signatures/{signatureId}": {
       "schema": { "$ref": "#/entities/EmailSignature" },
       "description": "User-owned email signatures with active default selection."
+    },
+    "/campaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/Campaign" },
+      "description": "User-owned grouped email campaign history records."
     },
     "/auditLogs/{auditLogId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

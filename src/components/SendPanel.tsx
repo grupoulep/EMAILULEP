@@ -1,5 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Ban,
+  History,
+  Paperclip,
+  RotateCcw,
+  Send,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
   I8AuditShield,
   I8ChevronDown,
   I8ChevronRight,
@@ -23,10 +32,13 @@ import {
   I8UserCheck,
   I8WarningTriangle,
 } from './Icons8';
+import { TestEmailModal } from './TestEmailModal';
 import type {
   AuditLogEntry,
+  CampaignRecord,
   ClientUser,
   DispatchJob,
+  EmailAttachment,
   EmailSignature,
   EmailTemplate,
   Folder,
@@ -34,6 +46,13 @@ import type {
   QueueState,
 } from '../types';
 import { api } from '../utils/api';
+import {
+  filesToEmailAttachments,
+  formatBytes,
+  getTotalAttachmentBytes,
+  MAX_ATTACHMENTS_COUNT,
+  MAX_TOTAL_ATTACHMENTS_BYTES,
+} from '../utils/attachments';
 import { exportAuditLogsToExcel } from '../utils/excel';
 import {
   appendSignatureToEmailBody,
@@ -47,16 +66,18 @@ import {
 const CADENCE_SECONDS = 1.5;
 const CADENCE_MS = 1500;
 
-type MonitorTab = 'timeline' | 'errors' | 'in_transit' | 'audit';
+type MonitorTab = 'timeline' | 'errors' | 'in_transit' | 'campaigns' | 'audit';
 
 type PendingConfirmation =
   | {
       kind: 'campaign';
       recipientCount: number;
+      skippedExcludedCount: number;
       previewRecipients: Array<{ name: string; email: string }>;
       templateName: string;
       templateId: string;
       signatureName: string | null;
+      attachmentNames: string[];
       estimatedSeconds: number;
     }
   | {
@@ -72,6 +93,7 @@ interface SendPanelProps {
   folders: Folder[];
   templates: EmailTemplate[];
   signatures: EmailSignature[];
+  campaigns: CampaignRecord[];
   queue: QueueState;
   auditLogs: AuditLogEntry[];
   preselectedFolderId: string | null;
@@ -114,6 +136,7 @@ export function SendPanel({
   folders,
   templates,
   signatures,
+  campaigns,
   queue,
   auditLogs,
   preselectedFolderId,
@@ -144,6 +167,12 @@ export function SendPanel({
   const [selectedSignatureId, setSelectedSignatureId] =
     useState<string>(defaultSignatureId);
   const prevDefaultSignatureIdRef = useRef<string>(defaultSignatureId);
+  const [attachments, setAttachments] = useState<EmailAttachment[]>([]);
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const [testModalOpen, setTestModalOpen] = useState(false);
+  const [deletingCampaignId, setDeletingCampaignId] = useState<string | null>(
+    null,
+  );
   const [recipientSearch, setRecipientSearch] = useState('');
   const [activeTab, setActiveTab] = useState<MonitorTab>('timeline');
   const [auditSearch, setAuditSearch] = useState('');
@@ -166,6 +195,7 @@ export function SendPanel({
   const [usersSectionOpen, setUsersSectionOpen] = useState(false);
   const [templateSectionOpen, setTemplateSectionOpen] = useState(true);
   const [signatureSectionOpen, setSignatureSectionOpen] = useState(true);
+  const [attachmentsSectionOpen, setAttachmentsSectionOpen] = useState(true);
   const [kpiOpen, setKpiOpen] = useState(true);
 
   const [fixingRecipientId, setFixingRecipientId] = useState<string | null>(
@@ -237,13 +267,28 @@ export function SendPanel({
     return result;
   }, [selectedFolderIds, folders, includeSubfolders]);
 
-  const resolvedRecipients = useMemo(() => {
+  const matchedRecipients = useMemo(() => {
     return users.filter(
       (u) =>
         selectedUserIds.has(u.id) ||
         u.folderIds.some((fid) => resolvedFolderSet.has(fid)),
     );
   }, [users, selectedUserIds, resolvedFolderSet]);
+
+  const excludedRecipients = useMemo(
+    () => matchedRecipients.filter((u) => Boolean(u.excluded)),
+    [matchedRecipients],
+  );
+
+  const resolvedRecipients = useMemo(
+    () => matchedRecipients.filter((u) => !u.excluded),
+    [matchedRecipients],
+  );
+
+  const totalAttachmentBytes = useMemo(
+    () => getTotalAttachmentBytes(attachments),
+    [attachments],
+  );
 
   const filteredContacts = useMemo(() => {
     const q = recipientSearch.trim().toLowerCase();
@@ -326,6 +371,7 @@ export function SendPanel({
       if (!q) return true;
       return (
         log.id.toLowerCase().includes(q) ||
+        log.campaignId.toLowerCase().includes(q) ||
         log.recipientName.toLowerCase().includes(q) ||
         log.recipientEmail.toLowerCase().includes(q) ||
         log.templateId.toLowerCase().includes(q) ||
@@ -334,6 +380,70 @@ export function SendPanel({
       );
     });
   }, [auditLogs, auditSearch, auditStatusFilter]);
+
+  // Combine persisted Firestore campaigns with synthesized summaries from legacy audit logs
+  const combinedCampaignHistory = useMemo<
+    Array<CampaignRecord & { isLegacy?: boolean }>
+  >(() => {
+    const existingIds = new Set(campaigns.map((c) => c.id));
+    const legacyGroups = new Map<string, AuditLogEntry[]>();
+
+    for (const log of auditLogs) {
+      if (!log.campaignId || existingIds.has(log.campaignId)) continue;
+      const list = legacyGroups.get(log.campaignId) ?? [];
+      list.push(log);
+      legacyGroups.set(log.campaignId, list);
+    }
+
+    const synthesized: Array<CampaignRecord & { isLegacy?: boolean }> = [];
+    for (const [campaignId, logs] of legacyGroups.entries()) {
+      const sorted = [...logs].sort((a, b) =>
+        a.timestamp.localeCompare(b.timestamp),
+      );
+      const first = sorted[0];
+      const last = sorted[sorted.length - 1];
+      const sentCount = logs.filter((l) => l.status === 'exito').length;
+      const errorCount = logs.filter((l) => l.status === 'error').length;
+      const inTransitCount = logs.filter(
+        (l) => l.status === 'en_transito',
+      ).length;
+      const folderNames = Array.from(
+        new Set(
+          logs
+            .map((l) => l.folderName)
+            .filter((n) => Boolean(n) && n !== 'Sin carpeta'),
+        ),
+      );
+      synthesized.push({
+        id: campaignId,
+        templateId: first.templateId,
+        templateName: first.templateName,
+        signatureId: null,
+        signatureName: null,
+        folderIds: [],
+        folderNames,
+        userIds: Array.from(new Set(logs.map((l) => l.recipientId))),
+        includeSubfolders: true,
+        attachmentNames: [],
+        senderEmail: '',
+        totalRecipients: logs.length,
+        sentCount,
+        errorCount,
+        inTransitCount,
+        skippedExcludedCount: 0,
+        status: 'completada',
+        startedAt: first.timestamp,
+        completedAt: last.timestamp,
+        createdAt: first.timestamp,
+        updatedAt: last.timestamp,
+        isLegacy: true,
+      });
+    }
+
+    return [...campaigns, ...synthesized].sort((a, b) =>
+      b.startedAt.localeCompare(a.startedAt),
+    );
+  }, [campaigns, auditLogs]);
 
   const toggleFolderSelection = (id: string) => {
     setSelectedFolderIds((prev) => {
@@ -364,6 +474,85 @@ export function SendPanel({
     return true;
   };
 
+  const handleAddAttachments = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const files = e.target.files;
+    e.target.value = '';
+    if (!files || files.length === 0) return;
+    const { added, errors } = await filesToEmailAttachments(files, attachments);
+    if (added.length > 0) {
+      setAttachments((prev) => [...prev, ...added]);
+      onNotify(
+        `${added.length} ${added.length === 1 ? 'archivo adjuntado' : 'archivos adjuntados'}.`,
+        'success',
+      );
+    }
+    if (errors.length > 0) {
+      onNotify(errors[0], 'error');
+    }
+  };
+
+  const handleRepeatCampaign = (
+    campaign: CampaignRecord & { isLegacy?: boolean },
+  ) => {
+    const validFolderIds = campaign.folderIds.filter((fid) =>
+      folders.some((f) => f.id === fid),
+    );
+    const validUserIds = campaign.userIds.filter((uid) =>
+      users.some((u) => u.id === uid),
+    );
+    setSelectedFolderIds(new Set(validFolderIds));
+    setSelectedUserIds(new Set(validUserIds));
+    setIncludeSubfolders(campaign.includeSubfolders);
+
+    const warnings: string[] = [];
+    if (templates.some((t) => t.id === campaign.templateId)) {
+      setSelectedTemplateId(campaign.templateId);
+    } else {
+      warnings.push('la plantilla original ya no existe');
+    }
+
+    if (campaign.signatureId === null) {
+      setSelectedSignatureId('__none__');
+    } else if (signatures.some((s) => s.id === campaign.signatureId)) {
+      setSelectedSignatureId(campaign.signatureId);
+    } else {
+      warnings.push('la firma original ya no existe');
+    }
+
+    if (campaign.attachmentNames.length > 0) {
+      warnings.push('vuelve a adjuntar los archivos locales si los necesitas');
+    }
+
+    setConfigOpen(true);
+    setFoldersSectionOpen(true);
+    setTemplateSectionOpen(true);
+    onNotify(
+      warnings.length > 0
+        ? `Configuración de ${campaign.id} cargada (nota: ${warnings.join(', ')}).`
+        : `Configuración de ${campaign.id} cargada y lista para enviar.`,
+      warnings.length > 0 ? 'info' : 'success',
+    );
+  };
+
+  const handleDeleteCampaign = async (campaignId: string) => {
+    setDeletingCampaignId(campaignId);
+    try {
+      await api.deleteCampaign(campaignId);
+      onNotify(`Campaña ${campaignId} eliminada del historial.`, 'info');
+    } catch (err) {
+      onNotify(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo eliminar la campaña.',
+        'error',
+      );
+    } finally {
+      setDeletingCampaignId(null);
+    }
+  };
+
   const requestStartDispatch = () => {
     if (!selectedTemplate) {
       onNotify('Selecciona una plantilla guardada antes de iniciar.', 'error');
@@ -371,7 +560,9 @@ export function SendPanel({
     }
     if (resolvedRecipients.length === 0) {
       onNotify(
-        'Elige al menos un usuario o una carpeta con contactos.',
+        excludedRecipients.length > 0
+          ? 'Todos los contactos seleccionados están marcados como "No enviar".'
+          : 'Elige al menos un usuario o una carpeta con contactos.',
         'error',
       );
       return;
@@ -398,6 +589,7 @@ export function SendPanel({
     setPendingConfirmation({
       kind: 'campaign',
       recipientCount: resolvedRecipients.length,
+      skippedExcludedCount: excludedRecipients.length,
       previewRecipients: resolvedRecipients.slice(0, 5).map((r) => ({
         name: r.fullName || 'Sin nombre',
         email: r.email || '(Sin correo)',
@@ -405,6 +597,7 @@ export function SendPanel({
       templateName: selectedTemplate.name,
       templateId: selectedTemplate.id,
       signatureName: selectedSignature ? selectedSignature.name : null,
+      attachmentNames: attachments.map((a) => a.name),
       estimatedSeconds: Math.ceil(resolvedRecipients.length * CADENCE_SECONDS),
     });
   };
@@ -435,14 +628,19 @@ export function SendPanel({
             folderIds: Array.from(selectedFolderIds),
             templateId: selectedTemplateId,
             signatureId: selectedSignature ? selectedSignature.id : null,
+            attachments,
             includeSubfolders,
             senderEmail: gmailAccount.email,
           },
           gmailToken,
         );
         setActiveTab('timeline');
+        const skippedMsg =
+          res.skippedExcludedCount > 0
+            ? ` (${res.skippedExcludedCount} excluidos omitidos)`
+            : '';
         onNotify(
-          `Cola iniciada (${res.campaignId}): ${res.totalQueued} correos saldrán desde ${gmailAccount.email} cada 1.5 segundos.`,
+          `Cola iniciada (${res.campaignId}): ${res.totalQueued} correos saldrán desde ${gmailAccount.email} cada 1.5 segundos${skippedMsg}.`,
           'success',
         );
       } else {
@@ -782,23 +980,35 @@ export function SendPanel({
                         const viaFolder = user.folderIds.some((fid) =>
                           resolvedFolderSet.has(fid),
                         );
+                        const isExcluded = Boolean(user.excluded);
                         const checked =
-                          selectedUserIds.has(user.id) || viaFolder;
+                          !isExcluded &&
+                          (selectedUserIds.has(user.id) || viaFolder);
                         return (
                           <label
                             key={user.id}
-                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[12px] cursor-pointer bg-white"
+                            className={`flex items-center justify-between gap-2 px-2.5 py-1.5 text-[12px] ${
+                              isExcluded
+                                ? 'bg-[#FFFBEB] cursor-not-allowed opacity-75'
+                                : 'bg-white cursor-pointer'
+                            }`}
                           >
                             <span className="flex items-center gap-2 min-w-0">
                               <input
                                 type="checkbox"
                                 checked={checked}
-                                disabled={viaFolder}
+                                disabled={viaFolder || isExcluded}
                                 onChange={() => toggleUserSelection(user.id)}
                                 className="h-3.5 w-3.5 accent-[#0F172A] shrink-0"
                               />
                               <span className="min-w-0">
-                                <span className="block font-medium text-[#0F172A] truncate">
+                                <span
+                                  className={`block font-medium truncate ${
+                                    isExcluded
+                                      ? 'line-through text-[#92400E]'
+                                      : 'text-[#0F172A]'
+                                  }`}
+                                >
                                   {user.fullName || 'Sin nombre'}
                                 </span>
                                 <span className="block font-mono text-[11px] text-[#64748B] truncate">
@@ -806,10 +1016,17 @@ export function SendPanel({
                                 </span>
                               </span>
                             </span>
-                            {viaFolder && (
-                              <span className="text-[10px] font-medium text-[#16A34A] shrink-0">
-                                Carpeta
+                            {isExcluded ? (
+                              <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-[#B45309] shrink-0">
+                                <Ban className="h-3 w-3" />
+                                No enviar
                               </span>
+                            ) : (
+                              viaFolder && (
+                                <span className="text-[10px] font-medium text-[#16A34A] shrink-0">
+                                  Carpeta
+                                </span>
+                              )
                             )}
                           </label>
                         );
@@ -955,10 +1172,114 @@ export function SendPanel({
                   </div>
                 )}
               </div>
+
+              {/* Accordion 5: Adjuntos */}
+              <div className="bg-white">
+                <button
+                  type="button"
+                  onClick={() => setAttachmentsSectionOpen((v) => !v)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left bg-white"
+                >
+                  <span className="flex items-center gap-2 text-[13px] font-semibold text-[#0F172A]">
+                    {attachmentsSectionOpen ? (
+                      <I8ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <I8ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    5. Adjuntos
+                  </span>
+                  <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                    {attachments.length}/{MAX_ATTACHMENTS_COUNT}
+                  </span>
+                </button>
+
+                {attachmentsSectionOpen && (
+                  <div className="px-4 pb-4 space-y-2.5 bg-white">
+                    <input
+                      ref={attachmentInputRef}
+                      type="file"
+                      multiple
+                      onChange={(e) => void handleAddAttachments(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={attachments.length >= MAX_ATTACHMENTS_COUNT}
+                      onClick={() => attachmentInputRef.current?.click()}
+                      className="w-full h-9 inline-flex items-center justify-center gap-1.5 px-3 text-[12px] font-medium text-[#0F172A] bg-white border border-dashed border-[#94A3B8] hover:border-[#0F172A] rounded-lg transition-colors disabled:opacity-45"
+                    >
+                      <Paperclip className="h-3.5 w-3.5" />
+                      <span>Adjuntar PDF, Word, Excel o imagen</span>
+                    </button>
+
+                    {attachments.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {attachments.map((att) => (
+                          <div
+                            key={att.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[11px]"
+                          >
+                            <span className="min-w-0 truncate text-[#0F172A] font-medium">
+                              {att.name}{' '}
+                              <span className="text-[#64748B] font-normal">
+                                ({formatBytes(att.sizeBytes)})
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAttachments((prev) =>
+                                  prev.filter((item) => item.id !== att.id),
+                                )
+                              }
+                              className="p-0.5 text-[#64748B] hover:text-[#DC2626] shrink-0"
+                              aria-label={`Quitar ${att.name}`}
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                        <div className="flex items-center justify-between text-[11px] text-[#64748B] font-mono tabular-nums pt-0.5">
+                          <span>
+                            Total: {formatBytes(totalAttachmentBytes)} /{' '}
+                            {formatBytes(MAX_TOTAL_ATTACHMENTS_BYTES)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setAttachments([])}
+                            className="font-sans text-[#DC2626] hover:underline"
+                          >
+                            Quitar todos
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#64748B]">
+                        Opcional · hasta {MAX_ATTACHMENTS_COUNT} archivos (máx.{' '}
+                        {formatBytes(MAX_TOTAL_ATTACHMENTS_BYTES)} en total).
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Pinned Launch Footer inside Configurator */}
             <div className="p-4 border-t border-[#CBD5E1] bg-white space-y-2.5 shrink-0">
+              {excludedRecipients.length > 0 && (
+                <div className="p-2.5 rounded-lg border border-[#FCD34D] bg-[#FFFBEB] text-[11px] text-[#92400E] flex items-start gap-2">
+                  <Ban className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="font-semibold tabular-nums">
+                      {excludedRecipients.length}
+                    </strong>{' '}
+                    {excludedRecipients.length === 1
+                      ? 'contacto marcado como "No enviar" será omitido.'
+                      : 'contactos marcados como "No enviar" serán omitidos.'}
+                  </span>
+                </div>
+              )}
+
               {liveValidation && !liveValidation.valid && (
                 <div className="p-2.5 rounded-lg border border-[#DC2626] bg-white text-[11px] text-[#DC2626] space-y-1">
                   <div className="font-semibold flex items-center justify-between gap-2">
@@ -992,7 +1313,7 @@ export function SendPanel({
 
               <div className="flex items-center justify-between text-[12px]">
                 <span className="text-[#475569]">
-                  Destinatarios únicos ({resolvedRecipients.length})
+                  Destinatarios activos ({resolvedRecipients.length})
                 </span>
                 <span className="font-mono text-[#0F172A] font-medium tabular-nums">
                   {totalEstimatedSeconds >= 60
@@ -1000,6 +1321,16 @@ export function SendPanel({
                     : `${totalEstimatedSeconds} s`}
                 </span>
               </div>
+
+              <button
+                type="button"
+                disabled={!selectedTemplate}
+                onClick={() => setTestModalOpen(true)}
+                className="w-full h-9 inline-flex items-center justify-center gap-1.5 px-3 text-[12px] font-semibold text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A] disabled:opacity-40 transition-colors"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>Enviar prueba a mi correo</span>
+              </button>
 
               <button
                 type="button"
@@ -1149,6 +1480,18 @@ export function SendPanel({
                   }`}
                 >
                   Aún no llegan ({notArrivedJobs.length})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('campaigns')}
+                  className={`px-3 py-1.5 text-[12px] font-medium rounded-md transition-colors whitespace-nowrap bg-white ${
+                    activeTab === 'campaigns'
+                      ? 'text-[#0F172A] font-semibold border border-[#0F172A]'
+                      : 'text-[#64748B] hover:text-[#0F172A] border border-transparent'
+                  }`}
+                >
+                  Campañas ({combinedCampaignHistory.length})
                 </button>
 
                 <button
@@ -1583,6 +1926,189 @@ export function SendPanel({
               </div>
             )}
 
+            {activeTab === 'campaigns' && (
+              <div className="space-y-4">
+                {combinedCampaignHistory.length === 0 ? (
+                  <div className="bg-white border border-[#CBD5E1] rounded-xl p-12 text-center">
+                    <History className="h-9 w-9 mx-auto text-[#64748B]" />
+                    <h3 className="mt-3 text-[15px] font-semibold text-[#0F172A]">
+                      Aún no hay campañas en el historial
+                    </h3>
+                    <p className="mt-1 text-[13px] text-[#64748B] max-w-md mx-auto">
+                      Cada envío masivo se guarda aquí con su plantilla, firma,
+                      carpetas, adjuntos y tasa de entrega para que puedas
+                      repetirlo con un clic.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {combinedCampaignHistory.map((camp) => {
+                      const processed =
+                        camp.sentCount + camp.errorCount + camp.inTransitCount;
+                      const total = Math.max(camp.totalRecipients, processed, 1);
+                      const successPct = Math.round(
+                        (camp.sentCount / total) * 100,
+                      );
+                      const statusLabel =
+                        camp.status === 'en_curso'
+                          ? 'En curso'
+                          : camp.status === 'pausada'
+                            ? 'Pausada'
+                            : camp.status === 'cancelada'
+                              ? 'Detenida'
+                              : 'Completada';
+                      const statusClasses =
+                        camp.status === 'en_curso'
+                          ? 'text-[#1D4ED8] border-[#93C5FD] bg-[#EFF6FF]'
+                          : camp.status === 'pausada'
+                            ? 'text-[#B45309] border-[#FCD34D] bg-[#FFFBEB]'
+                            : camp.status === 'cancelada'
+                              ? 'text-[#DC2626] border-[#FCA5A5] bg-[#FEF2F2]'
+                              : 'text-[#166534] border-[#86EFAC] bg-[#F0FDF4]';
+
+                      return (
+                        <div
+                          key={camp.id}
+                          className="bg-white border border-[#CBD5E1] rounded-xl p-4 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-[13px] font-bold text-[#0F172A]">
+                                  {camp.id}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${statusClasses}`}
+                                >
+                                  {statusLabel}
+                                </span>
+                                <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                                  {formatDateTime(camp.startedAt)}
+                                </span>
+                                {camp.senderEmail && (
+                                  <span className="font-mono text-[11px] text-[#475569]">
+                                    · {camp.senderEmail}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="text-[13px] text-[#0F172A]">
+                                <span className="font-semibold">
+                                  {camp.templateName || camp.templateId}
+                                </span>{' '}
+                                <span className="font-mono text-[11px] text-[#64748B]">
+                                  ({camp.templateId})
+                                </span>
+                                <span className="mx-2 text-[#CBD5E1]">·</span>
+                                <span className="text-[12px] text-[#475569]">
+                                  Firma:{' '}
+                                  <strong className="font-medium text-[#0F172A]">
+                                    {camp.signatureName ?? 'Sin firma'}
+                                  </strong>
+                                </span>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#64748B]">
+                                {camp.folderNames.length > 0 && (
+                                  <span>
+                                    Carpetas:{' '}
+                                    <strong className="font-medium text-[#334155]">
+                                      {camp.folderNames.join(', ')}
+                                    </strong>
+                                  </span>
+                                )}
+                                {camp.skippedExcludedCount > 0 && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#FFFBEB] border border-[#FCD34D] text-[#B45309] font-medium">
+                                    <Ban className="h-3 w-3" />
+                                    {camp.skippedExcludedCount} excluidos
+                                    omitidos
+                                  </span>
+                                )}
+                                {camp.attachmentNames.length > 0 && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F8FAFC] border border-[#CBD5E1] text-[#334155] font-medium">
+                                    <Paperclip className="h-3 w-3" />
+                                    {camp.attachmentNames.join(', ')}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleRepeatCampaign(camp)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A]"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                Repetir configuración
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAuditSearch(camp.id);
+                                  setAuditStatusFilter('all');
+                                  setActiveTab('audit');
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A]"
+                              >
+                                <I8AuditShield className="h-3.5 w-3.5" />
+                                Ver auditoría
+                              </button>
+                              {!camp.isLegacy && (
+                                <button
+                                  type="button"
+                                  disabled={deletingCampaignId === camp.id}
+                                  onClick={() =>
+                                    void handleDeleteCampaign(camp.id)
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[12px] font-medium text-[#DC2626] bg-white border border-[#FCA5A5] rounded-lg hover:border-[#DC2626] disabled:opacity-45"
+                                  aria-label={`Eliminar campaña ${camp.id}`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Delivery metrics & progress bar */}
+                          <div className="pt-2 border-t border-[#E2E8F0] space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] font-mono tabular-nums">
+                              <div className="flex flex-wrap items-center gap-3">
+                                <span className="text-[#0F172A]">
+                                  Total: <strong>{camp.totalRecipients}</strong>
+                                </span>
+                                <span className="text-[#16A34A]">
+                                  Entregados: <strong>{camp.sentCount}</strong>
+                                </span>
+                                <span className="text-[#DC2626]">
+                                  Errores: <strong>{camp.errorCount}</strong>
+                                </span>
+                                {camp.inTransitCount > 0 && (
+                                  <span className="text-[#D97706]">
+                                    En tránsito:{' '}
+                                    <strong>{camp.inTransitCount}</strong>
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-semibold text-[#0F172A]">
+                                {successPct}% entregados
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full rounded-full bg-[#F1F5F9] overflow-hidden">
+                              <div
+                                className="h-full bg-[#16A34A] transition-all"
+                                style={{ width: `${successPct}%` }}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {activeTab === 'audit' && (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1804,6 +2330,22 @@ export function SendPanel({
                         {pendingConfirmation.signatureName ?? 'Sin firma'}
                       </span>
                     </div>
+                    {pendingConfirmation.attachmentNames.length > 0 && (
+                      <div className="flex justify-between gap-2">
+                        <span className="text-[#64748B]">Adjuntos:</span>
+                        <span className="font-medium text-[#0F172A] truncate">
+                          {pendingConfirmation.attachmentNames.join(', ')}
+                        </span>
+                      </div>
+                    )}
+                    {pendingConfirmation.skippedExcludedCount > 0 && (
+                      <div className="flex justify-between gap-2 text-[#B45309]">
+                        <span>Excluidos omitidos:</span>
+                        <span className="font-semibold tabular-nums">
+                          {pendingConfirmation.skippedExcludedCount}
+                        </span>
+                      </div>
+                    )}
                   </>
                 )}
                 <div className="flex justify-between gap-2">
@@ -2004,6 +2546,22 @@ export function SendPanel({
             </div>
           </div>
         </div>
+      )}
+      {testModalOpen && selectedTemplate && (
+        <TestEmailModal
+          templateName={selectedTemplate.name}
+          subject={selectedTemplate.subject}
+          body={selectedTemplate.body}
+          signature={selectedSignature}
+          users={resolvedRecipients.length > 0 ? resolvedRecipients : users}
+          initialSampleUserId={resolvedRecipients[0]?.id ?? users[0]?.id}
+          initialAttachments={attachments}
+          gmailAccount={gmailAccount}
+          gmailToken={gmailToken}
+          onConnectGmail={onConnectGmail}
+          onClose={() => setTestModalOpen(false)}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

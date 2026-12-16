@@ -52,6 +52,7 @@ import {
 } from 'lucide-react';
 import type { ClientUser, EmailSignature, GmailAccountInfo } from '../types';
 import { api } from '../utils/api';
+import { formatUserFriendlyFirestoreError } from '../utils/firebase';
 import {
   buildImageHtml,
   compressImageFileToDataUrl,
@@ -328,10 +329,12 @@ export function SignaturesPanel({
 
   const codeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const visualEditorRef = useRef<HTMLDivElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
   const replaceImgInputRef = useRef<HTMLInputElement | null>(null);
   const savedRangeRef = useRef<Range | null>(null);
   const toolbarWrapRef = useRef<HTMLDivElement | null>(null);
   const lastSyncedSignatureIdRef = useRef<string | null>(null);
+  const justCreatedIdRef = useRef<string | null>(null);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isAutoSavingRef = useRef(false);
 
@@ -356,7 +359,7 @@ export function SignaturesPanel({
     [signatures, selectedId],
   );
 
-  // Sync fields ONLY when switching to a different signature
+  // Sync fields ONLY when switching to a different signature, protecting newly created IDs from race resets
   useEffect(() => {
     if (selectedId === '__new__') {
       if (lastSyncedSignatureIdRef.current !== '__new__') {
@@ -373,6 +376,9 @@ export function SignaturesPanel({
 
     const found = signatures.find((s) => s.id === selectedId);
     if (found) {
+      if (justCreatedIdRef.current === found.id) {
+        justCreatedIdRef.current = null;
+      }
       if (lastSyncedSignatureIdRef.current !== found.id) {
         lastSyncedSignatureIdRef.current = found.id;
         setOpenDropdown(null);
@@ -384,6 +390,9 @@ export function SignaturesPanel({
           );
         }
       }
+    } else if (justCreatedIdRef.current === selectedId) {
+      // Newly saved signature is waiting for parent state prop to reflect it — never reset or wipe editor
+      return;
     } else if (signatures.length > 0) {
       setSelectedId(signatures[0].id);
     } else {
@@ -855,9 +864,27 @@ export function SignaturesPanel({
     setViewMode(nextMode);
   };
 
+  const latestStateRef = useRef({
+    selectedId,
+    name,
+    body,
+    viewMode,
+    isDirty,
+    signaturesLength: signatures.length,
+  });
+  latestStateRef.current = {
+    selectedId,
+    name,
+    body,
+    viewMode,
+    isDirty,
+    signaturesLength: signatures.length,
+  };
+
   const performSave = useCallback(
     async (silent = false) => {
-      if (!name.trim()) return;
+      const trimmedName = name.trim();
+      if (!trimmedName) return;
       if (isAutoSavingRef.current) return;
 
       const latestBody =
@@ -870,36 +897,38 @@ export function SignaturesPanel({
       try {
         if (selectedId === '__new__') {
           const created = await api.createSignature({
-            name: name.trim(),
+            name: trimmedName,
             body: latestBody,
             isDefault: signatures.length === 0,
           });
+          justCreatedIdRef.current = created.id;
           lastSyncedSignatureIdRef.current = created.id;
           setSelectedId(created.id);
           if (!silent) {
             onNotify(
               created.isDefault
-                ? `Firma "${created.name}" guardada y activada para tus correos.`
-                : `Firma "${created.name}" guardada.`,
+                ? `Firma "${created.name}" guardada en la nube y activada para tus correos.`
+                : `Firma "${created.name}" guardada en la nube.`,
               'success',
             );
           }
         } else {
           const updated = await api.updateSignature(selectedId, {
-            name: name.trim(),
+            name: trimmedName,
             body: latestBody,
           });
           if (!silent) {
-            onNotify(`Firma "${updated.name}" actualizada.`, 'success');
+            onNotify(`Firma "${updated.name}" actualizada en la nube.`, 'success');
           }
         }
       } catch (err) {
-        if (!silent) {
-          onNotify(
-            err instanceof Error ? err.message : 'No se pudo guardar la firma.',
-            'error',
-          );
-        }
+        onNotify(
+          formatUserFriendlyFirestoreError(
+            err,
+            'No se pudo guardar la firma en la nube.',
+          ),
+          'error',
+        );
       } finally {
         isAutoSavingRef.current = false;
         setIsSaving(false);
@@ -907,6 +936,49 @@ export function SignaturesPanel({
     },
     [name, body, viewMode, selectedId, signatures.length, onNotify],
   );
+
+  // Flush any pending unsaved changes immediately (used on unmount and before switching signatures)
+  const flushPendingSave = useCallback(() => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const snap = latestStateRef.current;
+    const trimmedName = snap.name.trim();
+    if (!snap.isDirty || !trimmedName || isAutoSavingRef.current) return;
+
+    const latestBody =
+      snap.viewMode === 'editor' && visualEditorRef.current
+        ? visualEditorRef.current.innerHTML
+        : snap.body;
+
+    isAutoSavingRef.current = true;
+    const op =
+      snap.selectedId === '__new__'
+        ? api.createSignature({
+            name: trimmedName,
+            body: latestBody,
+            isDefault: snap.signaturesLength === 0,
+          })
+        : api.updateSignature(snap.selectedId, {
+            name: trimmedName,
+            body: latestBody,
+          });
+
+    void op
+      .catch((err) => {
+        onNotify(
+          formatUserFriendlyFirestoreError(
+            err,
+            'No se pudo guardar la firma en la nube.',
+          ),
+          'error',
+        );
+      })
+      .finally(() => {
+        isAutoSavingRef.current = false;
+      });
+  }, [onNotify]);
 
   // Automatic debounced save whenever name or body changes
   useEffect(() => {
@@ -929,6 +1001,19 @@ export function SignaturesPanel({
     };
   }, [isDirty, name, body, performSave]);
 
+  // Ensure leaving the Signatures section never drops pending edits
+  useEffect(() => {
+    return () => {
+      flushPendingSave();
+    };
+  }, [flushPendingSave]);
+
+  const handleSelectSignature = (nextId: string | '__new__') => {
+    if (nextId === selectedId) return;
+    flushPendingSave();
+    setSelectedId(nextId);
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (autoSaveTimerRef.current) {
@@ -936,6 +1021,7 @@ export function SignaturesPanel({
       autoSaveTimerRef.current = null;
     }
     if (!name.trim()) {
+      nameInputRef.current?.focus();
       onNotify('Asigna un nombre a la firma antes de guardarla.', 'error');
       return;
     }
@@ -958,9 +1044,10 @@ export function SignaturesPanel({
       }
     } catch (err) {
       onNotify(
-        err instanceof Error
-          ? err.message
-          : 'No se pudo cambiar la firma activa.',
+        formatUserFriendlyFirestoreError(
+          err,
+          'No se pudo cambiar la firma activa.',
+        ),
         'error',
       );
     } finally {
@@ -976,11 +1063,12 @@ export function SignaturesPanel({
         body: currentSignature.body,
         isDefault: false,
       });
+      justCreatedIdRef.current = copy.id;
       setSelectedId(copy.id);
       onNotify(`Firma duplicada como "${copy.name}".`, 'success');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al duplicar la firma.',
+        formatUserFriendlyFirestoreError(err, 'Error al duplicar la firma.'),
         'error',
       );
     }
@@ -995,7 +1083,7 @@ export function SignaturesPanel({
       onNotify(`Firma "${currentSignature.name}" eliminada.`, 'info');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al eliminar la firma.',
+        formatUserFriendlyFirestoreError(err, 'Error al eliminar la firma.'),
         'error',
       );
     }
@@ -1037,7 +1125,7 @@ export function SignaturesPanel({
             <select
               aria-label="Seleccionar firma guardada para editar"
               value={selectedId}
-              onChange={(e) => setSelectedId(e.target.value)}
+              onChange={(e) => handleSelectSignature(e.target.value)}
               className="h-9 max-w-[230px] px-2.5 text-[13px] font-medium bg-white border border-[#CBD5E1] rounded-lg text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
             >
               {selectedId === '__new__' && (
@@ -1093,7 +1181,7 @@ export function SignaturesPanel({
           <button
             type="button"
             onClick={() => {
-              setSelectedId('__new__');
+              handleSelectSignature('__new__');
               setViewMode('editor');
             }}
             className="inline-flex items-center gap-2 px-3.5 py-2 text-[13px] font-medium text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0"
@@ -1144,7 +1232,7 @@ export function SignaturesPanel({
                     <button
                       key={sig.id}
                       type="button"
-                      onClick={() => setSelectedId(sig.id)}
+                      onClick={() => handleSelectSignature(sig.id)}
                       className={`w-full text-left px-3 py-2.5 rounded-lg transition-colors border bg-white ${
                         isEditing
                           ? 'border-[#0F172A]'
@@ -1309,6 +1397,7 @@ export function SignaturesPanel({
                       Nombre de la firma
                     </label>
                     <input
+                      ref={nameInputRef}
                       id="signature-name-input"
                       type="text"
                       required
@@ -1317,6 +1406,13 @@ export function SignaturesPanel({
                       placeholder="Ej. Firma Institucional ULEP, Firma Dirección, Firma Soporte..."
                       className="w-full h-9 px-3 text-[13px] bg-white border border-[#CBD5E1] rounded-lg text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
                     />
+                    {selectedId === '__new__' &&
+                      !name.trim() &&
+                      Boolean(body.trim()) && (
+                        <p className="mt-1 text-[11px] font-medium text-[#B45309]">
+                          Escribe un nombre arriba para guardar esta firma automáticamente en la nube.
+                        </p>
+                      )}
                   </div>
 
                   {/* Quick Starter Designs Dropdown */}
