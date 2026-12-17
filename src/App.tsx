@@ -18,6 +18,7 @@ import { Sidebar } from './components/Sidebar';
 import { SignaturesPanel } from './components/SignaturesPanel';
 import { SurveyPanel } from './components/SurveyPanel';
 import { TemplatesPanel } from './components/TemplatesPanel';
+import { WorkspaceLoader } from './components/WorkspaceLoader';
 import type {
   AuditLogEntry,
   GmailAccountInfo,
@@ -31,6 +32,7 @@ import {
   persistAuditLogs,
   subscribeWorkspaceData,
   updateCampaignProgressDoc,
+  type WorkspaceLoadProgress,
   type WorkspaceSnapshot,
 } from './utils/firestoreDb';
 import {
@@ -107,6 +109,15 @@ function MainWorkspace() {
   const [workspaceData, setWorkspaceData] = useState<WorkspaceSnapshot | null>(
     null,
   );
+  const [loadProgress, setLoadProgress] = useState<WorkspaceLoadProgress>({
+    percent: 1,
+    loadedCount: 0,
+    totalCount: 7,
+    currentLabel: 'Verificando sesión...',
+    isSyncingBackground: false,
+  });
+  const [loaderCompleted, setLoaderCompleted] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [queueState, setQueueState] = useState<QueueState>(EMPTY_QUEUE);
   const [sessionAuditLogs, setSessionAuditLogs] = useState<AuditLogEntry[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -217,16 +228,38 @@ function MainWorkspace() {
   const hasWorkspaceDataRef = useRef(false);
   hasWorkspaceDataRef.current = Boolean(workspaceData);
 
+  const handleRetryLoad = useCallback(() => {
+    setLoadError(null);
+    setWorkspaceData(null);
+    setLoaderCompleted(false);
+    setLoadProgress({
+      percent: 12,
+      loadedCount: 0,
+      totalCount: 7,
+      currentLabel: 'Reconectando con la nube...',
+      isSyncingBackground: false,
+    });
+    setReloadNonce((n) => n + 1);
+  }, []);
+
   // Subscribe to persistent workspace data keyed by primitive UID so reconnecting Gmail never tears down listeners or wipes cache
   useEffect(() => {
     if (!authReady) return;
     if (!authUid) {
       setWorkspaceData(null);
+      setLoaderCompleted(false);
       setLoadError(null);
       return;
     }
 
     setLoadError(null);
+    setLoadProgress({
+      percent: 25,
+      loadedCount: 0,
+      totalCount: 7,
+      currentLabel: 'Conectando con la nube...',
+      isSyncingBackground: false,
+    });
     const unsubscribe = subscribeWorkspaceData(
       authUid,
       (snapshot) => {
@@ -243,10 +276,13 @@ function MainWorkspace() {
           notify(friendly, 'error');
         }
       },
+      (progress) => {
+        setLoadProgress(progress);
+      },
     );
 
     return () => unsubscribe();
-  }, [authReady, authUid, notify]);
+  }, [authReady, authUid, reloadNonce, notify]);
 
   // Subscribe to live client dispatch queue events and persist completed audit logs & campaign metrics
   useEffect(() => {
@@ -305,26 +341,18 @@ function MainWorkspace() {
     });
   }, [authUid]);
 
-  // Initial auth hydration skeleton
+  // Initial auth hydration with real 1–100% progress bar
   if (!authReady) {
     return (
-      <div className="min-h-screen flex bg-white">
-        <GoogleIconGradientDefs />
-        <div className="hidden lg:block w-[244px] bg-white border-r border-[#CBD5E1] p-5 space-y-4">
-          <div className="h-7 w-32 bg-white border border-[#E2E8F0] rounded animate-pulse" />
-          <div className="space-y-2 pt-4">
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-          </div>
-        </div>
-        <div className="flex-1 p-6 space-y-4 bg-white">
-          <div className="h-12 w-72 bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-          <div className="h-[420px] w-full bg-white border border-[#CBD5E1] rounded-xl animate-pulse" />
-        </div>
-      </div>
+      <WorkspaceLoader
+        phase="auth"
+        targetPercent={22}
+        loadedCount={0}
+        totalCount={7}
+        statusLabel="Verificando sesión de Google..."
+        isDataReady={false}
+        onRetry={() => window.location.reload()}
+      />
     );
   }
 
@@ -420,8 +448,8 @@ function MainWorkspace() {
           </p>
           <button
             type="button"
-            onClick={() => window.location.reload()}
-            className="px-4 py-2 text-[13px] font-medium text-white bg-[#0F172A] rounded-lg hover:bg-[#1E293B]"
+            onClick={handleRetryLoad}
+            className="px-4 py-2 text-[13px] font-medium text-white bg-[#0F172A] rounded-lg hover:bg-[#1E293B] cursor-pointer"
           >
             Reintentar
           </button>
@@ -430,25 +458,20 @@ function MainWorkspace() {
     );
   }
 
-  if (!workspaceData) {
+  if (!workspaceData || !loaderCompleted) {
     return (
-      <div className="min-h-screen flex bg-white">
-        <GoogleIconGradientDefs />
-        <div className="hidden lg:block w-[244px] bg-white border-r border-[#CBD5E1] p-5 space-y-4">
-          <div className="h-7 w-32 bg-white border border-[#E2E8F0] rounded animate-pulse" />
-          <div className="space-y-2 pt-4">
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-            <div className="h-10 w-full bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-          </div>
-        </div>
-        <div className="flex-1 p-6 space-y-4 bg-white">
-          <div className="h-12 w-72 bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
-          <div className="h-[420px] w-full bg-white border border-[#CBD5E1] rounded-xl animate-pulse" />
-        </div>
-      </div>
+      <WorkspaceLoader
+        phase="data"
+        targetPercent={workspaceData ? 100 : loadProgress.percent}
+        loadedCount={loadProgress.loadedCount}
+        totalCount={loadProgress.totalCount}
+        statusLabel={
+          workspaceData ? '¡Datos listos!' : loadProgress.currentLabel
+        }
+        isDataReady={Boolean(workspaceData)}
+        onComplete={() => setLoaderCompleted(true)}
+        onRetry={handleRetryLoad}
+      />
     );
   }
 
@@ -601,8 +624,8 @@ function MainWorkspace() {
         )}
       </main>
 
-      {/* Small Persistent-Feedback Auto-Save Message */}
-      {saveStatus.state !== 'idle' && (
+      {/* Small Persistent-Feedback Auto-Save or Background Sync Message */}
+      {(saveStatus.state !== 'idle' || loadProgress.isSyncingBackground) && (
         <div
           role="status"
           aria-live="polite"
@@ -614,7 +637,9 @@ function MainWorkspace() {
                 : 'border-[#2563EB] text-[#0F172A]'
           }`}
         >
-          {saveStatus.state === 'saving' && (
+          {(saveStatus.state === 'saving' ||
+            (saveStatus.state === 'idle' &&
+              loadProgress.isSyncingBackground)) && (
             <I8Clock className="h-3.5 w-3.5 shrink-0 animate-spin" />
           )}
           {saveStatus.state === 'saved' && (
@@ -623,7 +648,11 @@ function MainWorkspace() {
           {saveStatus.state === 'error' && (
             <I8ErrorCircle className="h-3.5 w-3.5 shrink-0" />
           )}
-          <span className="whitespace-nowrap">{saveStatus.message}</span>
+          <span className="whitespace-nowrap">
+            {saveStatus.state !== 'idle'
+              ? saveStatus.message
+              : 'Sincronizando datos con la nube...'}
+          </span>
           {saveStatus.state === 'error' && (
             <button
               type="button"

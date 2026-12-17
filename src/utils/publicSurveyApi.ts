@@ -5,7 +5,6 @@ import {
   getDocFromServer,
   getFirestore,
   increment,
-  initializeFirestore,
   serverTimestamp,
   Timestamp,
   writeBatch,
@@ -24,17 +23,7 @@ let cachedPublicDb: Firestore | null = null;
 function getPublicFirestore(): Firestore {
   if (cachedPublicDb) return cachedPublicDb;
   const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-  try {
-    cachedPublicDb = initializeFirestore(
-      app,
-      {
-        experimentalAutoDetectLongPolling: true,
-      },
-      firebaseConfig.firestoreDatabaseId,
-    );
-  } catch {
-    cachedPublicDb = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-  }
+  cachedPublicDb = getFirestore(app, firebaseConfig.firestoreDatabaseId);
   return cachedPublicDb;
 }
 

@@ -14,7 +14,8 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 function initCrossBrowserFirestore(): Firestore {
-  // Prefer durable IndexedDB persistence + multi-tab sync so writes never vanish on reload or brief disconnects
+  // Prefer durable IndexedDB persistence + multi-tab sync without experimentalAutoDetectLongPolling
+  // (auto-detect long-polling can stall initial loads for ~10s behind proxies/iframes)
   try {
     return initializeFirestore(
       app,
@@ -22,33 +23,20 @@ function initCrossBrowserFirestore(): Firestore {
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
-        experimentalAutoDetectLongPolling: true,
       },
       firebaseConfig.firestoreDatabaseId,
     );
   } catch {
-    // Fallback for single-tab or private-browsing contexts where multi-tab IndexedDB is restricted
     try {
       return initializeFirestore(
         app,
         {
           localCache: persistentLocalCache(),
-          experimentalAutoDetectLongPolling: true,
         },
         firebaseConfig.firestoreDatabaseId,
       );
     } catch {
-      try {
-        return initializeFirestore(
-          app,
-          {
-            experimentalAutoDetectLongPolling: true,
-          },
-          firebaseConfig.firestoreDatabaseId,
-        );
-      } catch {
-        return getFirestore(app, firebaseConfig.firestoreDatabaseId);
-      }
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
     }
   }
 }

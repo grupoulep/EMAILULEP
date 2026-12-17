@@ -2,6 +2,9 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
+  getDocsFromServer,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -11,6 +14,8 @@ import {
   where,
   writeBatch,
   type DocumentData,
+  type Query,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 import type {
   AuditLogEntry,
@@ -378,6 +383,14 @@ export interface WorkspaceSnapshot {
   auditLogs: AuditLogEntry[];
 }
 
+export interface WorkspaceLoadProgress {
+  percent: number;
+  loadedCount: number;
+  totalCount: number;
+  currentLabel: string;
+  isSyncingBackground: boolean;
+}
+
 export function getCachedWorkspaceData(): WorkspaceSnapshot {
   return {
     folders: cachedFolders,
@@ -390,141 +403,332 @@ export function getCachedWorkspaceData(): WorkspaceSnapshot {
   };
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timeout')), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function fetchCollectionFast(
+  q: Query<DocumentData>,
+  timeoutMs = 5500,
+): Promise<{ snap: QuerySnapshot<DocumentData>; fromServer: boolean }> {
+  try {
+    const snap = await withTimeout(getDocsFromServer(q), timeoutMs);
+    return { snap, fromServer: true };
+  } catch {
+    // Fallback to cache-first getDocs so offline or slow links never stall
+    const snap = await withTimeout(getDocs(q), 3000);
+    return { snap, fromServer: !snap.metadata.fromCache };
+  }
+}
+
 export function subscribeWorkspaceData(
   ownerId: string,
   onUpdate: (data: WorkspaceSnapshot) => void,
   onError?: (err: Error) => void,
+  onProgress?: (progress: WorkspaceLoadProgress) => void,
 ): () => void {
-  let foldersLoaded = false;
-  let contactsLoaded = false;
-  let templatesLoaded = false;
-  let signaturesLoaded = false;
-  let surveysLoaded = false;
-  let campaignsLoaded = false;
-  let auditLoaded = false;
+  let isDisposed = false;
   let hasEmittedInitial = false;
+
+  const collectionsMeta = [
+    { key: 'folders', label: 'Carpetas' },
+    { key: 'contacts', label: 'Contactos' },
+    { key: 'templates', label: 'Plantillas' },
+    { key: 'signatures', label: 'Firmas de correo' },
+    { key: 'surveys', label: 'Encuestas' },
+    { key: 'campaigns', label: 'Historial de envíos' },
+    { key: 'auditLogs', label: 'Registro de auditoría' },
+  ] as const;
+
+  type CollectionKey = (typeof collectionsMeta)[number]['key'];
+  const totalCount = collectionsMeta.length;
+  const loadedKeys = new Set<CollectionKey>();
+  const serverSyncedKeys = new Set<CollectionKey>();
 
   workspaceListeners.add(onUpdate);
 
+  const reportProgress = (labelOverride?: string) => {
+    if (isDisposed || !onProgress) return;
+    const loadedCount = loadedKeys.size;
+    // Map initial 7 collections across 25% -> 100% (1% -> 24% is auth hydration)
+    const percent =
+      loadedCount >= totalCount
+        ? 100
+        : Math.min(96, Math.round(25 + (loadedCount / totalCount) * 72));
+    const nextPending = collectionsMeta.find((c) => !loadedKeys.has(c.key));
+    const currentLabel =
+      labelOverride ??
+      (loadedCount >= totalCount
+        ? 'Datos sincronizados'
+        : `Cargando ${nextPending?.label.toLowerCase() ?? 'datos'}...`);
+    onProgress({
+      percent,
+      loadedCount,
+      totalCount,
+      currentLabel,
+      isSyncingBackground:
+        loadedCount >= totalCount && serverSyncedKeys.size < totalCount,
+    });
+  };
+
   const emitIfReady = () => {
-    if (
-      hasEmittedInitial ||
-      (foldersLoaded &&
-        contactsLoaded &&
-        templatesLoaded &&
-        signaturesLoaded &&
-        surveysLoaded &&
-        campaignsLoaded &&
-        auditLoaded)
-    ) {
+    if (isDisposed) return;
+    if (hasEmittedInitial || loadedKeys.size >= totalCount) {
       hasEmittedInitial = true;
       emitWorkspaceSnapshot();
     }
   };
 
-  // Safety fallback so a slow/blocked single collection never freezes the workspace
-  const initialFallbackTimer = setTimeout(() => {
-    if (!hasEmittedInitial) {
-      hasEmittedInitial = true;
-      emitWorkspaceSnapshot();
+  const markCollectionLoaded = (
+    key: CollectionKey,
+    fromServer: boolean,
+    label?: string,
+  ) => {
+    if (isDisposed) return;
+    loadedKeys.add(key);
+    if (fromServer) {
+      serverSyncedKeys.add(key);
     }
-  }, 2500);
+    reportProgress(label);
+    emitIfReady();
+  };
 
-  const handleErr = (err: unknown, path: string, markLoaded: () => void) => {
-    markLoaded();
+  const handleErr = (err: unknown, path: CollectionKey) => {
+    if (isDisposed) return;
+    markCollectionLoaded(path, false);
     try {
       handleFirestoreError(err, OperationType.LIST, path);
     } catch (wrapped) {
       onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
     }
-    emitIfReady();
   };
 
+  const applyFolders = (snap: QuerySnapshot<DocumentData>) => {
+    if (snap.metadata.fromCache && snap.empty && cachedFolders.length > 0) return;
+    cachedFolders = snap.docs
+      .map((d) => mapFolderDoc(d.data(), d.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  };
+
+  const applyContacts = (snap: QuerySnapshot<DocumentData>) => {
+    if (snap.metadata.fromCache && snap.empty && cachedUsers.length > 0) return;
+    cachedUsers = snap.docs
+      .map((d) => mapContactDoc(d.data(), d.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  };
+
+  const applyTemplates = (snap: QuerySnapshot<DocumentData>) => {
+    if (snap.metadata.fromCache && snap.empty && cachedTemplates.length > 0) return;
+    cachedTemplates = snap.docs
+      .map((d) => mapTemplateDoc(d.data(), d.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  };
+
+  const applySignatures = (snap: QuerySnapshot<DocumentData>) => {
+    if (snap.metadata.fromCache && snap.empty && cachedSignatures.length > 0) return;
+    cachedSignatures = snap.docs
+      .map((d) => mapSignatureDoc(d.data(), d.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  };
+
+  const applySurveys = (snap: QuerySnapshot<DocumentData>) => {
+    if (snap.metadata.fromCache && snap.empty && cachedSurveys.length > 0) return;
+    cachedSurveys = snap.docs
+      .map((d) => mapSurveyDoc(d.data(), d.id))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  };
+
+  const applyCampaigns = (snap: QuerySnapshot<DocumentData>) => {
+    if (snap.metadata.fromCache && snap.empty && cachedCampaigns.length > 0) return;
+    cachedCampaigns = snap.docs
+      .map((d) => mapCampaignDoc(d.data(), d.id))
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  };
+
+  const applyAuditLogs = (snap: QuerySnapshot<DocumentData>) => {
+    if (snap.metadata.fromCache && snap.empty && cachedAuditLogs.length > 0) return;
+    cachedAuditLogs = snap.docs
+      .map((d) => mapAuditDoc(d.data(), d.id))
+      .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  };
+
+  const qFolders = query(
+    collection(db, 'folders'),
+    where('ownerId', '==', ownerId),
+    limit(500),
+  );
+  const qContacts = query(
+    collection(db, 'contacts'),
+    where('ownerId', '==', ownerId),
+    limit(5000),
+  );
+  const qTemplates = query(
+    collection(db, 'templates'),
+    where('ownerId', '==', ownerId),
+    limit(300),
+  );
+  const qSignatures = query(
+    collection(db, 'signatures'),
+    where('ownerId', '==', ownerId),
+    limit(100),
+  );
+  const qSurveys = query(
+    collection(db, 'surveys'),
+    where('ownerId', '==', ownerId),
+    limit(200),
+  );
+  const qCampaigns = query(
+    collection(db, 'campaigns'),
+    where('ownerId', '==', ownerId),
+    limit(300),
+  );
+  const qAudit = query(
+    collection(db, 'auditLogs'),
+    where('ownerId', '==', ownerId),
+    limit(500),
+  );
+
+  // Initial progress kick-off
+  reportProgress('Conectando con la nube...');
+
+  // Phase 1: Fast parallel server fetch (unary RPC — resolves in ~200-500ms without WebChannel handshake stalls)
+  const fastFetchSpecs: Array<{
+    key: CollectionKey;
+    label: string;
+    q: Query<DocumentData>;
+    apply: (snap: QuerySnapshot<DocumentData>) => void;
+  }> = [
+    { key: 'folders', label: 'Carpetas cargadas', q: qFolders, apply: applyFolders },
+    { key: 'contacts', label: 'Contactos cargados', q: qContacts, apply: applyContacts },
+    { key: 'templates', label: 'Plantillas cargadas', q: qTemplates, apply: applyTemplates },
+    { key: 'signatures', label: 'Firmas cargadas', q: qSignatures, apply: applySignatures },
+    { key: 'surveys', label: 'Encuestas cargadas', q: qSurveys, apply: applySurveys },
+    { key: 'campaigns', label: 'Historial cargado', q: qCampaigns, apply: applyCampaigns },
+    { key: 'auditLogs', label: 'Auditoría cargada', q: qAudit, apply: applyAuditLogs },
+  ];
+
+  for (const spec of fastFetchSpecs) {
+    void fetchCollectionFast(spec.q)
+      .then(({ snap, fromServer }) => {
+        if (isDisposed) return;
+        spec.apply(snap);
+        markCollectionLoaded(spec.key, fromServer);
+      })
+      .catch((err) => {
+        // Ignore timeout here since live onSnapshot will still deliver data continuously
+        if (err instanceof Error && err.message === 'timeout') {
+          markCollectionLoaded(spec.key, false);
+          return;
+        }
+        handleErr(err, spec.key);
+      });
+  }
+
+  // Phase 2: Continuous real-time listeners so data keeps syncing live even after the page finishes loading
   const unsubFolders = onSnapshot(
-    query(collection(db, 'folders'), where('ownerId', '==', ownerId)),
+    qFolders,
     (snap) => {
-      cachedFolders = snap.docs
-        .map((d) => mapFolderDoc(d.data(), d.id))
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      foldersLoaded = true;
-      emitIfReady();
+      if (isDisposed) return;
+      // Do not mark initial load complete solely on an empty local-cache snapshot before server replies
+      if (snap.metadata.fromCache && snap.empty && !hasEmittedInitial) return;
+      applyFolders(snap);
+      markCollectionLoaded('folders', !snap.metadata.fromCache);
     },
-    (err) => handleErr(err, 'folders', () => (foldersLoaded = true)),
+    (err) => handleErr(err, 'folders'),
   );
 
   const unsubContacts = onSnapshot(
-    query(collection(db, 'contacts'), where('ownerId', '==', ownerId)),
+    qContacts,
     (snap) => {
-      cachedUsers = snap.docs
-        .map((d) => mapContactDoc(d.data(), d.id))
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      contactsLoaded = true;
-      emitIfReady();
+      if (isDisposed) return;
+      if (snap.metadata.fromCache && snap.empty && !hasEmittedInitial) return;
+      applyContacts(snap);
+      markCollectionLoaded('contacts', !snap.metadata.fromCache);
     },
-    (err) => handleErr(err, 'contacts', () => (contactsLoaded = true)),
+    (err) => handleErr(err, 'contacts'),
   );
 
   const unsubTemplates = onSnapshot(
-    query(collection(db, 'templates'), where('ownerId', '==', ownerId)),
+    qTemplates,
     (snap) => {
-      cachedTemplates = snap.docs
-        .map((d) => mapTemplateDoc(d.data(), d.id))
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      templatesLoaded = true;
-      emitIfReady();
+      if (isDisposed) return;
+      if (snap.metadata.fromCache && snap.empty && !hasEmittedInitial) return;
+      applyTemplates(snap);
+      markCollectionLoaded('templates', !snap.metadata.fromCache);
     },
-    (err) => handleErr(err, 'templates', () => (templatesLoaded = true)),
+    (err) => handleErr(err, 'templates'),
   );
 
   const unsubSignatures = onSnapshot(
-    query(collection(db, 'signatures'), where('ownerId', '==', ownerId)),
+    qSignatures,
     (snap) => {
-      cachedSignatures = snap.docs
-        .map((d) => mapSignatureDoc(d.data(), d.id))
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      signaturesLoaded = true;
-      emitIfReady();
+      if (isDisposed) return;
+      if (snap.metadata.fromCache && snap.empty && !hasEmittedInitial) return;
+      applySignatures(snap);
+      markCollectionLoaded('signatures', !snap.metadata.fromCache);
     },
-    (err) => handleErr(err, 'signatures', () => (signaturesLoaded = true)),
+    (err) => handleErr(err, 'signatures'),
   );
 
   const unsubSurveys = onSnapshot(
-    query(collection(db, 'surveys'), where('ownerId', '==', ownerId)),
+    qSurveys,
     (snap) => {
-      cachedSurveys = snap.docs
-        .map((d) => mapSurveyDoc(d.data(), d.id))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      surveysLoaded = true;
-      emitIfReady();
+      if (isDisposed) return;
+      if (snap.metadata.fromCache && snap.empty && !hasEmittedInitial) return;
+      applySurveys(snap);
+      markCollectionLoaded('surveys', !snap.metadata.fromCache);
     },
-    (err) => handleErr(err, 'surveys', () => (surveysLoaded = true)),
+    (err) => handleErr(err, 'surveys'),
   );
 
   const unsubCampaigns = onSnapshot(
-    query(collection(db, 'campaigns'), where('ownerId', '==', ownerId)),
+    qCampaigns,
     (snap) => {
-      cachedCampaigns = snap.docs
-        .map((d) => mapCampaignDoc(d.data(), d.id))
-        .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
-      campaignsLoaded = true;
-      emitIfReady();
+      if (isDisposed) return;
+      if (snap.metadata.fromCache && snap.empty && !hasEmittedInitial) return;
+      applyCampaigns(snap);
+      markCollectionLoaded('campaigns', !snap.metadata.fromCache);
     },
-    (err) => handleErr(err, 'campaigns', () => (campaignsLoaded = true)),
+    (err) => handleErr(err, 'campaigns'),
   );
 
   const unsubAudit = onSnapshot(
-    query(collection(db, 'auditLogs'), where('ownerId', '==', ownerId)),
+    qAudit,
     (snap) => {
-      cachedAuditLogs = snap.docs
-        .map((d) => mapAuditDoc(d.data(), d.id))
-        .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-      auditLoaded = true;
-      emitIfReady();
+      if (isDisposed) return;
+      if (snap.metadata.fromCache && snap.empty && !hasEmittedInitial) return;
+      applyAuditLogs(snap);
+      markCollectionLoaded('auditLogs', !snap.metadata.fromCache);
     },
-    (err) => handleErr(err, 'auditLogs', () => (auditLoaded = true)),
+    (err) => handleErr(err, 'auditLogs'),
   );
 
+  // Safety fallback: even on extreme network degradation, enter the app after 6s while background listeners keep syncing
+  const initialFallbackTimer = setTimeout(() => {
+    if (!isDisposed && !hasEmittedInitial) {
+      for (const meta of collectionsMeta) {
+        loadedKeys.add(meta.key);
+      }
+      hasEmittedInitial = true;
+      reportProgress('Sincronizando en segundo plano...');
+      emitWorkspaceSnapshot();
+    }
+  }, 6000);
+
   return () => {
+    isDisposed = true;
     clearTimeout(initialFallbackTimer);
     workspaceListeners.delete(onUpdate);
     unsubFolders();
