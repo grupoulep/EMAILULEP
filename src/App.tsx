@@ -1,5 +1,6 @@
 import type { User } from 'firebase/auth';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CommandPalette } from './components/CommandPalette';
 import { ConnectionPanel } from './components/ConnectionPanel';
 import { FoldersPanel } from './components/FoldersPanel';
 import {
@@ -11,6 +12,7 @@ import {
   I8InfoCircle,
   I8SuccessCircle,
 } from './components/Icons8';
+import { OverviewPanel } from './components/OverviewPanel';
 import { PublicSurveyView } from './components/PublicSurveyView';
 import { RegisterUsersPanel } from './components/RegisterUsersPanel';
 import { SendPanel } from './components/SendPanel';
@@ -21,6 +23,7 @@ import { TemplatesPanel } from './components/TemplatesPanel';
 import { WorkspaceLoader } from './components/WorkspaceLoader';
 import type {
   AuditLogEntry,
+  CampaignRecord,
   GmailAccountInfo,
   QueueState,
   SidebarSection,
@@ -38,6 +41,7 @@ import {
 import {
   clearGmailAccessToken,
   connectGmailAccount,
+  disconnectGmailAccount,
   initGmailAuth,
 } from './utils/gmailAuth';
 import {
@@ -102,7 +106,7 @@ export default function App() {
 
 function MainWorkspace() {
   const [activeSection, setActiveSection] =
-    useState<SidebarSection>('registrar');
+    useState<SidebarSection>('inicio');
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
 
@@ -122,13 +126,31 @@ function MainWorkspace() {
   const [sessionAuditLogs, setSessionAuditLogs] = useState<AuditLogEntry[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
   const [sheetFolderFilter, setSheetFolderFilter] = useState<string | null>(
     null,
   );
+  const [sheetSearchQuery, setSheetSearchQuery] = useState<string>('');
+  const [sheetQuickFilter, setSheetQuickFilter] = useState<
+    'all' | 'excluded' | 'issues'
+  >('all');
+  const [sheetNavNonce, setSheetNavNonce] = useState(0);
+  const [templateInitialId, setTemplateInitialId] = useState<string | null>(
+    null,
+  );
+  const [templateNavNonce, setTemplateNavNonce] = useState(0);
   const [sendFolderPreselect, setSendFolderPreselect] = useState<string | null>(
     null,
   );
+  const [sendUserIdsPreselect, setSendUserIdsPreselect] = useState<
+    string[] | null
+  >(null);
+  const [sendTemplatePreselect, setSendTemplatePreselect] = useState<
+    string | null
+  >(null);
+  const [sendCampaignPreselect, setSendCampaignPreselect] =
+    useState<CampaignRecord | null>(null);
   const [missingCellsHighlight, setMissingCellsHighlight] = useState<Record<
     string,
     string[]
@@ -144,16 +166,31 @@ function MainWorkspace() {
     return subscribeSaveStatus(setSaveStatus);
   }, []);
 
-  // Warn before closing/reloading if a cloud write is still syncing
+  const queueIsRunningRef = useRef(false);
+  queueIsRunningRef.current = queueState.isRunning;
+
+  // Warn before closing/reloading if a cloud write or live email campaign is still running
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (hasPendingCloudWrites()) {
+      if (hasPendingCloudWrites() || queueIsRunningRef.current) {
         e.preventDefault();
         e.returnValue = '';
       }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, []);
+
+  // Global Ctrl+K / Cmd+K shortcut for instant search & navigation
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
   // Google Gmail client-side session (access token kept strictly in memory)
@@ -219,6 +256,23 @@ function MainWorkspace() {
         err instanceof Error
           ? err.message
           : 'No se pudo desconectar la cuenta.',
+        'error',
+      );
+    }
+  }, [notify]);
+
+  const handleSignOutWorkspace = useCallback(async () => {
+    try {
+      await api.disconnectGmailServer().catch(() => {});
+      await disconnectGmailAccount();
+      setGmailAccount(null);
+      setGmailToken(null);
+      setWorkspaceData(null);
+      setLoaderCompleted(false);
+      notify('Sesión cerrada correctamente.', 'info');
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : 'No se pudo cerrar sesión.',
         'error',
       );
     }
@@ -500,6 +554,8 @@ function MainWorkspace() {
           setActiveSection(sec);
           if (sec !== 'registrar') {
             setSheetFolderFilter(null);
+            setSheetSearchQuery('');
+            setSheetQuickFilter('all');
           }
         }}
         userCount={workspaceData.users.length}
@@ -517,20 +573,68 @@ function MainWorkspace() {
         hasActiveSignature={Boolean(activeSignature)}
         queue={queueState}
         gmailAccount={gmailAccount}
+        accountEmail={authUser?.email ?? null}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onSignOut={() => void handleSignOutWorkspace()}
         mobileOpen={mobileMenuOpen}
         onToggleMobile={() => setMobileMenuOpen((v) => !v)}
       />
 
       <main className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden bg-white">
+        {activeSection === 'inicio' && (
+          <OverviewPanel
+            users={workspaceData.users}
+            folders={workspaceData.folders}
+            templates={workspaceData.templates}
+            signatures={workspaceData.signatures}
+            surveys={workspaceData.surveys}
+            campaigns={workspaceData.campaigns}
+            auditLogs={mergedAuditLogs}
+            queue={queueState}
+            gmailAccount={gmailAccount}
+            gmailToken={gmailToken}
+            onNavigate={(sec) => setActiveSection(sec)}
+            onConnectGmail={handleConnectGmail}
+            onOpenHygieneIssues={() => {
+              setMissingCellsHighlight(null);
+              setSheetFolderFilter('all');
+              setSheetSearchQuery('');
+              setSheetQuickFilter('issues');
+              setSheetNavNonce((n) => n + 1);
+              setActiveSection('registrar');
+            }}
+            onOpenTemplateInEditor={(templateId) => {
+              setTemplateInitialId(templateId);
+              setTemplateNavNonce((n) => n + 1);
+              setActiveSection('plantillas');
+            }}
+            onUseTemplateInSend={(templateId) => {
+              setSendTemplatePreselect(templateId);
+              setActiveSection('enviar');
+            }}
+            onRepeatCampaignInSend={(campaign) => {
+              setSendCampaignPreselect(campaign);
+              setActiveSection('enviar');
+            }}
+            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          />
+        )}
+
         {activeSection === 'registrar' && (
           <RegisterUsersPanel
-            key={sheetFolderFilter ?? 'all'}
+            key={`${sheetFolderFilter ?? 'all'}-${sheetNavNonce}`}
             users={workspaceData.users}
             folders={workspaceData.folders}
             initialFolderFilter={sheetFolderFilter ?? 'all'}
+            initialSearchQuery={sheetSearchQuery}
+            initialQuickFilter={sheetQuickFilter}
             highlightMissingCells={missingCellsHighlight}
             onClearMissingHighlight={() => setMissingCellsHighlight(null)}
             onOpenSurvey={() => setActiveSection('encuesta')}
+            onSendToUsers={(userIds) => {
+              setSendUserIdsPreselect(userIds);
+              setActiveSection('enviar');
+            }}
             onNotify={notify}
           />
         )}
@@ -551,7 +655,10 @@ function MainWorkspace() {
             users={workspaceData.users}
             onOpenFolderInSheet={(folderId) => {
               setMissingCellsHighlight(null);
+              setSheetSearchQuery('');
+              setSheetQuickFilter('all');
               setSheetFolderFilter(folderId);
+              setSheetNavNonce((n) => n + 1);
               setActiveSection('registrar');
             }}
             onSendToFolder={(folderId) => {
@@ -564,14 +671,20 @@ function MainWorkspace() {
 
         {activeSection === 'plantillas' && (
           <TemplatesPanel
+            key={`tpl-${templateNavNonce}`}
             templates={workspaceData.templates}
             signatures={workspaceData.signatures}
             users={workspaceData.users}
+            initialTemplateId={templateInitialId}
             senderAccount={senderAccount}
             gmailAccount={gmailAccount}
             gmailToken={gmailToken}
             onConnectGmail={handleConnectGmail}
             onGoToSignatures={() => setActiveSection('firmas')}
+            onUseInSend={(templateId) => {
+              setSendTemplatePreselect(templateId);
+              setActiveSection('enviar');
+            }}
             onNotify={notify}
           />
         )}
@@ -581,6 +694,7 @@ function MainWorkspace() {
             signatures={workspaceData.signatures}
             users={workspaceData.users}
             senderAccount={senderAccount}
+            onGoToSend={() => setActiveSection('enviar')}
             onNotify={notify}
           />
         )}
@@ -596,12 +710,21 @@ function MainWorkspace() {
             auditLogs={mergedAuditLogs}
             preselectedFolderId={sendFolderPreselect}
             onClearPreselectedFolder={() => setSendFolderPreselect(null)}
+            preselectedUserIds={sendUserIdsPreselect}
+            onClearPreselectedUsers={() => setSendUserIdsPreselect(null)}
+            preselectedTemplateId={sendTemplatePreselect}
+            onClearPreselectedTemplate={() => setSendTemplatePreselect(null)}
+            preselectedCampaign={sendCampaignPreselect}
+            onClearPreselectedCampaign={() => setSendCampaignPreselect(null)}
             onGoToTemplates={() => setActiveSection('plantillas')}
             onGoToSignatures={() => setActiveSection('firmas')}
             onGoToConnection={() => setActiveSection('conexion')}
             onFixMissingFields={(missingMap) => {
               setSheetFolderFilter('all');
+              setSheetSearchQuery('');
+              setSheetQuickFilter('all');
               setMissingCellsHighlight(missingMap);
+              setSheetNavNonce((n) => n + 1);
               setActiveSection('registrar');
             }}
             gmailAccount={gmailAccount}
@@ -623,6 +746,49 @@ function MainWorkspace() {
           />
         )}
       </main>
+
+      <CommandPalette
+        isOpen={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        users={workspaceData.users}
+        folders={workspaceData.folders}
+        templates={workspaceData.templates}
+        signatures={workspaceData.signatures}
+        onNavigate={(sec) => setActiveSection(sec)}
+        onSelectContact={(user) => {
+          setMissingCellsHighlight(null);
+          setSheetFolderFilter('all');
+          setSheetQuickFilter('all');
+          setSheetSearchQuery(user.email || user.fullName);
+          setSheetNavNonce((n) => n + 1);
+          setActiveSection('registrar');
+        }}
+        onSendToContact={(user) => {
+          setSendUserIdsPreselect([user.id]);
+          setActiveSection('enviar');
+        }}
+        onOpenFolderInSheet={(folderId) => {
+          setMissingCellsHighlight(null);
+          setSheetSearchQuery('');
+          setSheetQuickFilter('all');
+          setSheetFolderFilter(folderId);
+          setSheetNavNonce((n) => n + 1);
+          setActiveSection('registrar');
+        }}
+        onSendToFolder={(folderId) => {
+          setSendFolderPreselect(folderId);
+          setActiveSection('enviar');
+        }}
+        onOpenTemplate={(templateId) => {
+          setTemplateInitialId(templateId);
+          setTemplateNavNonce((n) => n + 1);
+          setActiveSection('plantillas');
+        }}
+        onUseTemplateInSend={(templateId) => {
+          setSendTemplatePreselect(templateId);
+          setActiveSection('enviar');
+        }}
+      />
 
       {/* Small Persistent-Feedback Auto-Save or Background Sync Message */}
       {(saveStatus.state !== 'idle' || loadProgress.isSyncingBackground) && (

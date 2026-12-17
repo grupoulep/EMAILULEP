@@ -44,6 +44,7 @@ import {
   CornerDownLeft,
   ImagePlus,
   Monitor,
+  Send,
   Shapes,
   Smartphone,
   Sparkles,
@@ -273,6 +274,7 @@ interface SignaturesPanelProps {
   signatures: EmailSignature[];
   users: ClientUser[];
   senderAccount?: GmailAccountInfo | null;
+  onGoToSend?: () => void;
   onNotify: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
@@ -280,6 +282,7 @@ export function SignaturesPanel({
   signatures,
   users,
   senderAccount = null,
+  onGoToSend,
   onNotify,
 }: SignaturesPanelProps) {
   const activeEmailSignature = useMemo(
@@ -1178,13 +1181,24 @@ export function SignaturesPanel({
             )}
           </div>
 
+          {onGoToSend && (
+            <button
+              type="button"
+              onClick={onGoToSend}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-[12px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Send className="h-3.5 w-3.5" />
+              Ir a Enviar
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
               handleSelectSignature('__new__');
               setViewMode('editor');
             }}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-[13px] font-medium text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-[13px] font-medium text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <I8Plus className="h-4 w-4" />
             Nueva firma

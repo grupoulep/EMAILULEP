@@ -489,6 +489,7 @@ class ClientDispatchEngine {
     folderIds: string[];
     templateId: string;
     includeSubfolders?: boolean;
+    intervalMs?: number;
     accessToken: string;
     senderEmail?: string | null;
     users: ClientUser[];
@@ -503,6 +504,11 @@ class ClientDispatchEngine {
         'Conecta tu cuenta de Google en el bloque Conexión antes de enviar correos.',
       );
     }
+
+    const safeIntervalMs = Math.max(
+      CLIENT_CADENCE_MS,
+      Math.min(15000, Math.round(params.intervalMs ?? CLIENT_CADENCE_MS)),
+    );
 
     const { template, users, folders, signature = null, attachments = [] } = params;
     if (!template) {
@@ -590,7 +596,7 @@ class ClientDispatchEngine {
       activeTemplateId: template.id,
       activeTemplateName: template.name,
       currentJobId: null,
-      intervalMs: CLIENT_CADENCE_MS,
+      intervalMs: safeIntervalMs,
       nextDispatchAt: null,
       startedAt: now,
       jobs: newJobs,
@@ -722,13 +728,13 @@ class ClientDispatchEngine {
       status: outcome === 'entregado' ? 'exito' : 'error',
       attempt: job.attempt,
       timestamp: now,
-      delayAppliedMs: CLIENT_CADENCE_MS,
+      delayAppliedMs: this.queue.intervalMs || CLIENT_CADENCE_MS,
       errorMessage: job.errorMessage,
       checks: {
         emailSyntaxValid: true,
         domainReachable: outcome === 'entregado',
         templateVariablesResolved: true,
-        cadenceIntervalMs: CLIENT_CADENCE_MS,
+        cadenceIntervalMs: this.queue.intervalMs || CLIENT_CADENCE_MS,
         smtpCode:
           outcome === 'entregado'
             ? '250 2.0.0 OK — Entrega confirmada'
@@ -806,7 +812,10 @@ class ClientDispatchEngine {
       return;
     }
 
-    const enforcedDelayMs = CLIENT_CADENCE_MS;
+    const enforcedDelayMs = Math.max(
+      CLIENT_CADENCE_MS,
+      this.queue.intervalMs || CLIENT_CADENCE_MS,
+    );
     const scheduledAt = new Date(Date.now() + enforcedDelayMs).toISOString();
 
     nextJob.status = 'enviando';
@@ -866,7 +875,7 @@ class ClientDispatchEngine {
       };
     }
 
-    const sendRes = await sendEmailViaBrowserGmail({
+    let sendRes = await sendEmailViaBrowserGmail({
       accessToken: this.activeAccessToken,
       to: job.recipientEmail.trim(),
       subject: job.resolvedSubject,
@@ -874,6 +883,27 @@ class ClientDispatchEngine {
       fromEmail: this.activeSenderEmail,
       attachments: job.attachments,
     });
+
+    // Bounded single automatic retry on transient rate-limit (429) or network hiccup (503)
+    if (
+      !sendRes.ok &&
+      (sendRes.httpStatus === 429 || sendRes.httpStatus === 503) &&
+      this.queue.isRunning &&
+      !this.queue.isPaused &&
+      this.activeAccessToken
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      if (this.queue.isRunning && !this.queue.isPaused && this.activeAccessToken) {
+        sendRes = await sendEmailViaBrowserGmail({
+          accessToken: this.activeAccessToken,
+          to: job.recipientEmail.trim(),
+          subject: job.resolvedSubject,
+          body: job.resolvedBody,
+          fromEmail: this.activeSenderEmail,
+          attachments: job.attachments,
+        });
+      }
+    }
 
     if (sendRes.ok) {
       return {
@@ -922,7 +952,7 @@ class ClientDispatchEngine {
 
     const evaluation = await this.evaluateAndDispatch(
       job,
-      Math.max(CLIENT_CADENCE_MS, actualIntervalMs),
+      Math.max(enforcedDelayMs, actualIntervalMs),
     );
     const now = new Date().toISOString();
 

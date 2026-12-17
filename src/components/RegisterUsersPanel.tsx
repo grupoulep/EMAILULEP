@@ -15,7 +15,7 @@ import {
   I8Trash,
   I8Upload,
 } from './Icons8';
-import { Ban, CheckCircle2, Sparkles } from 'lucide-react';
+import { Ban, CheckCircle2, Send, Sparkles } from 'lucide-react';
 import type { ClientStatus, ClientUser, Folder } from '../types';
 import { api } from '../utils/api';
 import { analyzeContactHygiene } from '../utils/contactHygiene';
@@ -35,9 +35,12 @@ interface RegisterUsersPanelProps {
   users: ClientUser[];
   folders: Folder[];
   initialFolderFilter?: string | null;
+  initialSearchQuery?: string;
+  initialQuickFilter?: 'all' | 'excluded' | 'issues';
   highlightMissingCells?: Record<string, string[]> | null;
   onClearMissingHighlight?: () => void;
   onOpenSurvey?: () => void;
+  onSendToUsers?: (userIds: string[]) => void;
   onNotify: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
@@ -225,12 +228,15 @@ export function RegisterUsersPanel({
   users,
   folders,
   initialFolderFilter = 'all',
+  initialSearchQuery = '',
+  initialQuickFilter = 'all',
   highlightMissingCells = null,
   onClearMissingHighlight,
   onOpenSurvey,
+  onSendToUsers,
   onNotify,
 }: RegisterUsersPanelProps) {
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearchQuery);
   const [folderFilter, setFolderFilter] = useState<string>(
     initialFolderFilter ?? 'all',
   );
@@ -239,7 +245,7 @@ export function RegisterUsersPanel({
   );
   const [quickViewFilter, setQuickViewFilter] = useState<
     'all' | 'excluded' | 'issues'
-  >('all');
+  >(initialQuickFilter);
   const [hygieneModalOpen, setHygieneModalOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [editingCell, setEditingCell] = useState<{
@@ -1364,6 +1370,18 @@ export function RegisterUsersPanel({
             <span className="text-[12px] font-semibold text-[#0F172A] tabular-nums">
               {selectedIds.size} seleccionados
             </span>
+
+            {onSendToUsers && (
+              <button
+                type="button"
+                onClick={() => onSendToUsers(Array.from(selectedIds))}
+                title="Enviar correo directamente a los contactos seleccionados"
+                className="inline-flex items-center gap-1.5 h-9 px-3 text-[12px] font-semibold text-white bg-[#1D4ED8] border border-[#1D4ED8] rounded-lg hover:bg-[#1E40AF] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>Enviar ({selectedIds.size})</span>
+              </button>
+            )}
 
             <select
               value={batchMode}

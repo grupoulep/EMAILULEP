@@ -1,4 +1,5 @@
 export type SidebarSection =
+  | 'inicio'
   | 'registrar'
   | 'encuesta'
   | 'carpetas'

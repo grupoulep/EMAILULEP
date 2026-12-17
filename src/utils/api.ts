@@ -237,6 +237,7 @@ export const api = {
       signatureId?: string | null;
       attachments?: EmailAttachment[];
       includeSubfolders?: boolean;
+      intervalMs?: number;
       senderEmail?: string | null;
     },
     accessToken: string,

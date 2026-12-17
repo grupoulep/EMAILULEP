@@ -325,11 +325,13 @@ interface TemplatesPanelProps {
   templates: EmailTemplate[];
   signatures?: EmailSignature[];
   users: ClientUser[];
+  initialTemplateId?: string | null;
   senderAccount?: GmailAccountInfo | null;
   gmailAccount?: GmailAccountInfo | null;
   gmailToken?: string | null;
   onConnectGmail?: () => Promise<void>;
   onGoToSignatures?: () => void;
+  onUseInSend?: (templateId: string) => void;
   onNotify: (message: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
@@ -337,16 +339,24 @@ export function TemplatesPanel({
   templates,
   signatures = [],
   users,
+  initialTemplateId = null,
   senderAccount = null,
   gmailAccount = null,
   gmailToken = null,
   onConnectGmail,
   onGoToSignatures,
+  onUseInSend,
   onNotify,
 }: TemplatesPanelProps) {
-  const [selectedId, setSelectedId] = useState<string | '__new__'>(
-    templates[0]?.id ?? '__new__',
-  );
+  const [selectedId, setSelectedId] = useState<string | '__new__'>(() => {
+    if (
+      initialTemplateId &&
+      templates.some((t) => t.id === initialTemplateId)
+    ) {
+      return initialTemplateId;
+    }
+    return templates[0]?.id ?? '__new__';
+  });
   const [name, setName] = useState('');
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
@@ -1380,10 +1390,22 @@ export function TemplatesPanel({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {activeTemplate && onUseInSend && (
+                  <button
+                    type="button"
+                    onClick={() => onUseInSend(activeTemplate.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-[12px] font-semibold text-[#0F172A] bg-white border border-[#0F172A] rounded-lg hover:bg-[#F8FAFC] whitespace-nowrap shrink-0 cursor-pointer"
+                    title="Abrir el módulo Enviar con esta plantilla seleccionada"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    Usar en envío
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => setTestModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-[12px] font-medium text-[#1D4ED8] bg-white border border-[#93C5FD] rounded-lg hover:bg-[#EFF6FF] whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-[12px] font-medium text-[#1D4ED8] bg-white border border-[#93C5FD] rounded-lg hover:bg-[#EFF6FF] whitespace-nowrap shrink-0 cursor-pointer"
                   title="Enviar un correo de prueba real a tu bandeja de Gmail"
                 >
                   <Send className="h-3.5 w-3.5" />

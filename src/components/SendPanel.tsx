@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban,
+  Eye,
   History,
   Paperclip,
   RotateCcw,
@@ -32,6 +33,7 @@ import {
   I8UserCheck,
   I8WarningTriangle,
 } from './Icons8';
+import { RecipientPreviewModal } from './RecipientPreviewModal';
 import { TestEmailModal } from './TestEmailModal';
 import type {
   AuditLogEntry,
@@ -63,8 +65,11 @@ import {
   type CampaignValidationResult,
 } from '../utils/templateVariables';
 
-const CADENCE_SECONDS = 1.5;
-const CADENCE_MS = 1500;
+const CADENCE_OPTIONS = [
+  { label: 'Rápido · 1.5 s', ms: 1500, desc: 'Lotes pequeños' },
+  { label: 'Equilibrado · 3 s', ms: 3000, desc: 'Recomendado' },
+  { label: 'Seguro · 5 s', ms: 5000, desc: 'Lotes grandes' },
+] as const;
 
 type MonitorTab = 'timeline' | 'errors' | 'in_transit' | 'campaigns' | 'audit';
 
@@ -98,6 +103,12 @@ interface SendPanelProps {
   auditLogs: AuditLogEntry[];
   preselectedFolderId: string | null;
   onClearPreselectedFolder: () => void;
+  preselectedUserIds?: string[] | null;
+  onClearPreselectedUsers?: () => void;
+  preselectedTemplateId?: string | null;
+  onClearPreselectedTemplate?: () => void;
+  preselectedCampaign?: CampaignRecord | null;
+  onClearPreselectedCampaign?: () => void;
   onGoToTemplates: () => void;
   onGoToSignatures: () => void;
   onGoToConnection: () => void;
@@ -141,6 +152,12 @@ export function SendPanel({
   auditLogs,
   preselectedFolderId,
   onClearPreselectedFolder,
+  preselectedUserIds,
+  onClearPreselectedUsers,
+  preselectedTemplateId,
+  onClearPreselectedTemplate,
+  preselectedCampaign,
+  onClearPreselectedCampaign,
   onGoToTemplates,
   onGoToSignatures,
   onGoToConnection,
@@ -169,6 +186,8 @@ export function SendPanel({
   const prevDefaultSignatureIdRef = useRef<string>(defaultSignatureId);
   const [attachments, setAttachments] = useState<EmailAttachment[]>([]);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const [cadenceMs, setCadenceMs] = useState<number>(1500);
+  const [previewModalOpen, setPreviewModalOpen] = useState(false);
   const [testModalOpen, setTestModalOpen] = useState(false);
   const [deletingCampaignId, setDeletingCampaignId] = useState<string | null>(
     null,
@@ -215,6 +234,27 @@ export function SendPanel({
       onClearPreselectedFolder();
     }
   }, [preselectedFolderId, onClearPreselectedFolder]);
+
+  useEffect(() => {
+    if (preselectedUserIds && preselectedUserIds.length > 0) {
+      setSelectedFolderIds(new Set());
+      setSelectedUserIds(new Set(preselectedUserIds));
+      setConfigOpen(true);
+      setUsersSectionOpen(true);
+      onClearPreselectedUsers?.();
+    }
+  }, [preselectedUserIds, onClearPreselectedUsers]);
+
+  useEffect(() => {
+    if (preselectedTemplateId) {
+      if (templates.some((t) => t.id === preselectedTemplateId)) {
+        setSelectedTemplateId(preselectedTemplateId);
+        setConfigOpen(true);
+        setTemplateSectionOpen(true);
+      }
+      onClearPreselectedTemplate?.();
+    }
+  }, [preselectedTemplateId, templates, onClearPreselectedTemplate]);
 
   useEffect(() => {
     if (!selectedTemplateId && templates.length > 0) {
@@ -536,6 +576,14 @@ export function SendPanel({
     );
   };
 
+  useEffect(() => {
+    if (preselectedCampaign) {
+      handleRepeatCampaign(preselectedCampaign);
+      onClearPreselectedCampaign?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preselectedCampaign]);
+
   const handleDeleteCampaign = async (campaignId: string) => {
     setDeletingCampaignId(campaignId);
     try {
@@ -598,13 +646,16 @@ export function SendPanel({
       templateId: selectedTemplate.id,
       signatureName: selectedSignature ? selectedSignature.name : null,
       attachmentNames: attachments.map((a) => a.name),
-      estimatedSeconds: Math.ceil(resolvedRecipients.length * CADENCE_SECONDS),
+      estimatedSeconds: Math.ceil(
+        resolvedRecipients.length * (cadenceMs / 1000),
+      ),
     });
   };
 
   const requestRetryJobs = (jobsToRetry: DispatchJob[]) => {
     if (!ensureGmailReady()) return;
     if (jobsToRetry.length === 0) return;
+    const retryIntervalSec = (queue.intervalMs || cadenceMs) / 1000;
     setPendingConfirmation({
       kind: 'retry',
       jobIds: jobsToRetry.map((j) => j.id),
@@ -613,7 +664,7 @@ export function SendPanel({
         name: j.recipientName || 'Sin nombre',
         email: j.recipientEmail || '(Sin correo)',
       })),
-      estimatedSeconds: Math.ceil(jobsToRetry.length * CADENCE_SECONDS),
+      estimatedSeconds: Math.ceil(jobsToRetry.length * retryIntervalSec),
     });
   };
 
@@ -630,6 +681,7 @@ export function SendPanel({
             signatureId: selectedSignature ? selectedSignature.id : null,
             attachments,
             includeSubfolders,
+            intervalMs: cadenceMs,
             senderEmail: gmailAccount.email,
           },
           gmailToken,
@@ -640,7 +692,7 @@ export function SendPanel({
             ? ` (${res.skippedExcludedCount} excluidos omitidos)`
             : '';
         onNotify(
-          `Cola iniciada (${res.campaignId}): ${res.totalQueued} correos saldrán desde ${gmailAccount.email} cada 1.5 segundos${skippedMsg}.`,
+          `Cola iniciada (${res.campaignId}): ${res.totalQueued} correos saldrán desde ${gmailAccount.email} cada ${(cadenceMs / 1000).toFixed(1).replace(/\.0$/, '')} segundos${skippedMsg}.`,
           'success',
         );
       } else {
@@ -651,7 +703,7 @@ export function SendPanel({
         );
         setActiveTab('timeline');
         onNotify(
-          `${res.retriedCount} correos reingresados a la cola de 1.5 segundos.`,
+          `${res.retriedCount} correos reingresados a la cola secuencial.`,
           'success',
         );
       }
@@ -719,13 +771,29 @@ export function SendPanel({
     }
   };
 
+  const activeQueueCadenceMs = queue.intervalMs || cadenceMs;
+  const activeQueueCadenceSec = activeQueueCadenceMs / 1000;
+  const cadenceLabel = `${(cadenceMs / 1000).toFixed(1).replace(/\.0$/, '')} s`;
   const totalEstimatedSeconds = Number(
-    (resolvedRecipients.length * CADENCE_SECONDS).toFixed(1),
+    (resolvedRecipients.length * (cadenceMs / 1000)).toFixed(1),
   );
   const countdownProgress =
     queue.isRunning && !queue.isPaused && queue.nextDispatchAt
-      ? Math.min(100, Math.max(0, ((CADENCE_MS - remainingMs) / CADENCE_MS) * 100))
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            ((activeQueueCadenceMs - remainingMs) / activeQueueCadenceMs) * 100,
+          ),
+        )
       : 0;
+  const processedJobsCount = deliveredJobs.length + errorJobs.length + inTransitOnlyCount;
+  const overallProgressPercent =
+    queue.jobs.length > 0
+      ? Math.round((processedJobsCount / queue.jobs.length) * 100)
+      : 0;
+  const isQueueCompleted =
+    !queue.isRunning && !queue.isPaused && queue.jobs.length > 0 && notArrivedJobs.length === 0;
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-white">
@@ -750,7 +818,7 @@ export function SendPanel({
               Enviar
             </h1>
             <div className="text-[12px] text-[#64748B] flex flex-wrap items-center gap-1.5">
-              <span>Intervalo 1.5 s / correo</span>
+              <span>Intervalo {cadenceLabel} / correo</span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums text-[#0F172A] font-medium">
                 {auditLogs.length} auditorías
@@ -1311,26 +1379,70 @@ export function SendPanel({
                 </div>
               )}
 
+              {/* Safe Send Speed Selector */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-[#475569]">
+                  <span>Velocidad de despacho</span>
+                  <span className="font-mono text-[#0F172A] font-medium tabular-nums">
+                    {totalEstimatedSeconds >= 60
+                      ? `${Math.floor(totalEstimatedSeconds / 60)}m ${Math.round(totalEstimatedSeconds % 60)}s`
+                      : `${totalEstimatedSeconds} s`}{' '}
+                    est.
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg">
+                  {CADENCE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.ms}
+                      type="button"
+                      disabled={queue.isRunning}
+                      onClick={() => setCadenceMs(opt.ms)}
+                      title={`${opt.label} (${opt.desc})`}
+                      className={`py-1 px-1.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                        cadenceMs === opt.ms
+                          ? 'bg-white text-[#0F172A] font-semibold border border-[#CBD5E1] shadow-xs'
+                          : 'text-[#64748B] hover:text-[#0F172A] border border-transparent'
+                      }`}
+                    >
+                      {opt.ms / 1000}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex items-center justify-between text-[12px]">
                 <span className="text-[#475569]">
                   Destinatarios activos ({resolvedRecipients.length})
                 </span>
-                <span className="font-mono text-[#0F172A] font-medium tabular-nums">
-                  {totalEstimatedSeconds >= 60
-                    ? `${Math.floor(totalEstimatedSeconds / 60)}m ${Math.round(totalEstimatedSeconds % 60)}s`
-                    : `${totalEstimatedSeconds} s`}
+                <span className="text-[11px] text-[#64748B]">
+                  {cadenceMs === 1500
+                    ? 'Rápido'
+                    : cadenceMs === 3000
+                      ? 'Recomendado'
+                      : 'Anti-spam'}
                 </span>
               </div>
 
-              <button
-                type="button"
-                disabled={!selectedTemplate}
-                onClick={() => setTestModalOpen(true)}
-                className="w-full h-9 inline-flex items-center justify-center gap-1.5 px-3 text-[12px] font-semibold text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A] disabled:opacity-40 transition-colors"
-              >
-                <Send className="h-3.5 w-3.5" />
-                <span>Enviar prueba a mi correo</span>
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={!selectedTemplate || resolvedRecipients.length === 0}
+                  onClick={() => setPreviewModalOpen(true)}
+                  className="h-9 inline-flex items-center justify-center gap-1.5 px-2.5 text-[12px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A] disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Eye className="h-3.5 w-3.5 shrink-0" />
+                  <span>Vista previa</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedTemplate}
+                  onClick={() => setTestModalOpen(true)}
+                  className="h-9 inline-flex items-center justify-center gap-1.5 px-2.5 text-[12px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A] disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Send className="h-3.5 w-3.5 shrink-0" />
+                  <span>Enviar prueba</span>
+                </button>
+              </div>
 
               <button
                 type="button"
@@ -1341,11 +1453,11 @@ export function SendPanel({
                   !selectedTemplateId
                 }
                 onClick={requestStartDispatch}
-                className="w-full h-10 inline-flex items-center justify-center gap-2 px-4 text-[13px] font-semibold text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] disabled:opacity-40 transition-colors"
+                className="w-full h-10 inline-flex items-center justify-center gap-2 px-4 text-[13px] font-semibold text-white bg-[#0F172A] border border-[#0F172A] rounded-lg hover:bg-[#1E293B] disabled:opacity-40 transition-colors cursor-pointer"
               >
                 <I8SendPlane className="h-4 w-4" />
                 {queue.isRunning
-                  ? 'Cola en ejecución...'
+                  ? `Enviando (${overallProgressPercent}%)...`
                   : isLaunching
                     ? 'Programando...'
                     : 'Iniciar envío secuencial'}
@@ -1414,31 +1526,106 @@ export function SendPanel({
               )}
             </div>
 
-            {/* Live 5-Second Delay Timer Bar */}
-            {(queue.isRunning || queue.isPaused) && currentJob && (
-              <div className="p-3 rounded-lg border border-[#0F172A] bg-white">
+            {/* Live Overall Campaign Progress + Current Job Countdown */}
+            {(queue.isRunning || queue.isPaused) && queue.jobs.length > 0 && (
+              <div className="p-3.5 rounded-lg border border-[#0F172A] bg-white space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                   <div className="flex items-center gap-2 min-w-0">
                     <I8Clock className="h-4 w-4 shrink-0" />
                     <span className="font-semibold text-[#0F172A] truncate">
-                      {queue.isPaused ? 'En pausa:' : 'Procesando:'}{' '}
-                      {currentJob.recipientName}
+                      {queue.isPaused
+                        ? 'Campaña pausada'
+                        : currentJob
+                          ? `Enviando a ${currentJob.recipientName}`
+                          : 'Procesando lote...'}
                     </span>
-                    <span className="font-mono text-[11px] text-[#64748B] truncate">
-                      {currentJob.recipientEmail}
-                    </span>
+                    {currentJob && (
+                      <span className="font-mono text-[11px] text-[#64748B] truncate">
+                        {currentJob.recipientEmail}
+                      </span>
+                    )}
                   </div>
-                  <div className="font-mono text-[12px] font-semibold text-[#0F172A] tabular-nums shrink-0">
-                    {queue.isPaused
-                      ? 'PAUSADO'
-                      : `${(remainingMs / 1000).toFixed(1)} s restantes`}
+                  <div className="flex items-center gap-2.5 font-mono text-[12px] tabular-nums shrink-0">
+                    <span className="text-[#475569]">
+                      {processedJobsCount}/{queue.jobs.length} ({overallProgressPercent}%)
+                    </span>
+                    <span className="font-semibold text-[#0F172A]">
+                      {queue.isPaused
+                        ? 'PAUSADO'
+                        : `${(remainingMs / 1000).toFixed(1)} s`}
+                    </span>
                   </div>
                 </div>
-                <div className="mt-2 h-1.5 w-full rounded-full border border-[#CBD5E1] bg-white overflow-hidden">
-                  <div
-                    className="h-full bg-gradient-to-r from-[#1E3A8A] via-[#2563EB] to-[#38BDF8] transition-all duration-100"
-                    style={{ width: `${countdownProgress}%` }}
-                  />
+                <div className="space-y-1.5">
+                  <div className="h-2 w-full rounded-full bg-[#F1F5F9] border border-[#E2E8F0] overflow-hidden">
+                    <div
+                      className="h-full bg-[#0F172A] transition-transform duration-200 origin-left"
+                      style={{
+                        transform: `scaleX(${Math.max(0.01, overallProgressPercent / 100)})`,
+                      }}
+                    />
+                  </div>
+                  {currentJob && !queue.isPaused && (
+                    <div className="h-1 w-full rounded-full bg-[#F1F5F9] overflow-hidden">
+                      <div
+                        className="h-full bg-[#2563EB] transition-all duration-100"
+                        style={{ width: `${countdownProgress}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Campaign Completed Summary Banner */}
+            {isQueueCompleted && (
+              <div className="p-3.5 rounded-lg border border-[#16A34A] bg-[#F0FDF4] flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0 text-[13px]">
+                  <I8SuccessCircle className="h-4 w-4 shrink-0" />
+                  <span className="font-semibold text-[#0F172A]">
+                    Lote {queue.activeCampaignId} completado:
+                  </span>
+                  <span className="font-mono text-[12px] tabular-nums text-[#15803D] font-semibold">
+                    {deliveredJobs.length} entregados
+                  </span>
+                  {errorJobs.length > 0 && (
+                    <>
+                      <span className="text-[#CBD5E1]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="font-mono text-[12px] tabular-nums text-[#DC2626] font-semibold">
+                        {errorJobs.length} fallidos
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {errorJobs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => requestRetryJobs(errorJobs)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-semibold text-white bg-[#DC2626] rounded-lg hover:bg-[#B91C1C] cursor-pointer whitespace-nowrap"
+                    >
+                      <I8Refresh className="h-3.5 w-3.5" />
+                      Reintentar fallidos
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const campaignLogs = auditLogs.filter(
+                        (l) => l.campaignId === queue.activeCampaignId,
+                      );
+                      exportAuditLogsToExcel(
+                        campaignLogs.length > 0 ? campaignLogs : auditLogs,
+                      );
+                      onNotify('Reporte del lote exportado a Excel.', 'success');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg hover:border-[#0F172A] cursor-pointer whitespace-nowrap"
+                  >
+                    <I8Download className="h-3.5 w-3.5" />
+                    Exportar reporte
+                  </button>
                 </div>
               </div>
             )}
@@ -1676,7 +1863,12 @@ export function SendPanel({
                                     ? formatClock(job.dispatchedAt)
                                     : job.status === 'enviando'
                                       ? `${(remainingMs / 1000).toFixed(1)} s`
-                                      : `+${(idx + 1) * 5} s`}
+                                      : `+${(
+                                          (queue.jobs
+                                            .slice(0, idx + 1)
+                                            .filter((j) => j.status === 'pendiente')
+                                            .length) * activeQueueCadenceSec
+                                        ).toFixed(1).replace(/\.0$/, '')} s`}
                                 </span>
 
                                 {job.status === 'error' && (
@@ -2546,6 +2738,17 @@ export function SendPanel({
             </div>
           </div>
         </div>
+      )}
+      {previewModalOpen && selectedTemplate && effectiveTemplate && (
+        <RecipientPreviewModal
+          recipients={resolvedRecipients}
+          templateName={selectedTemplate.name}
+          subject={effectiveTemplate.subject}
+          combinedBody={effectiveTemplate.body}
+          signatureName={selectedSignature ? selectedSignature.name : null}
+          attachments={attachments}
+          onClose={() => setPreviewModalOpen(false)}
+        />
       )}
       {testModalOpen && selectedTemplate && (
         <TestEmailModal
